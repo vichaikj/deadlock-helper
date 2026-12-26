@@ -1,10 +1,14 @@
-"""Tests sans réseau ni fenêtre : python test_helper.py"""
+"""Tests without network or window: python test_helper.py"""
 import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import game_builds as g
 import helper as h
+import purchase_mod as m
 
 ITEMS = {
     1: {"name": "Headshot Booster", "cost": 800, "slot": "weapon", "shop": True, "parts": []},
@@ -15,8 +19,8 @@ ITEMS = {
 }
 HEROES = {10: {"name": "Haze", "gun": 0.8}, 11: {"name": "Kelvin", "gun": 0.15}}
 BUILD = {"id": 9, "hero": 14, "name": "t", "categories": [
-    {"name": "Début", "optional": False, "mods": [{"id": 1, "note": ""}, {"id": 2, "note": ""}]},
-    {"name": "Vert", "optional": True, "mods": [{"id": 3, "note": ""}, {"id": 4, "note": ""}]},
+    {"name": "Early", "optional": False, "mods": [{"id": 1, "note": ""}, {"id": 2, "note": ""}]},
+    {"name": "Green", "optional": True, "mods": [{"id": 3, "note": ""}, {"id": 4, "note": ""}]},
 ]}
 
 
@@ -50,6 +54,11 @@ class LogTest(unittest.TestCase):
         self.add(line("friendly", [player(10), player(None)]) + line("enemy", [player(14, me=True), player(11)]))
         self.assertEqual(self.log.state(1), {"me": 14, "enemies": [{"hero": 10, "souls": 2000}], "clock": 385})
 
+    def test_hero_found_by_name_when_the_mod_gives_no_id(self):
+        self.add(line("friendly", [{**player(None, me=True), "hn": "Kelvin"}])
+                 + line("enemy", [{**player(None), "hn": "Haze"}, {**player(None), "hn": "#"}]))
+        self.assertEqual(self.log.state(1, HEROES), {"me": 11, "enemies": [{"hero": 10, "souls": 2000}], "clock": 385})
+
     def test_goes_stale(self):
         self.add(line("friendly", [player(14, me=True)]))
         self.assertIsNotNone(self.log.state(59))
@@ -82,6 +91,176 @@ class LogTest(unittest.TestCase):
             self.assertEqual(h.parse_souls(text), want, text)
 
 
+    def test_items_from_both_panels(self):
+        say = lambda panel, slots, names: "x [DLH-ITEMS] " + json.dumps({"v": 2, "panel": panel, "slots": slots, "names": names}) + "\n"
+        self.assertIsNone(self.log.bag(0))
+        self.add(say("A", 1, ["a", "b"]) + say("B", 2, ["a", "b"]))
+        self.assertEqual((self.log.bag(1), self.log.unread), ({"a", "b"}, 1))
+        self.add(say("A", 0, []) + say("B", 0, []), 2)
+        self.assertEqual((self.log.bag(3), self.log.unread), (set(), 0))
+        self.assertIsNone(self.log.bag(63))
+
+    def test_unreadable_items_are_not_an_empty_bag(self):
+        self.add('[DLH-ITEMS] {"v": 2, "panel": "A", "slots": 1, "names": []}\n'
+                 '[DLH-ITEMS] {"v": 2, "panel": "B", "slots": 0, "names": []}\n')
+        self.assertIsNone(self.log.bag(1))
+        self.assertEqual(self.log.unread, 1)
+
+
+class PurchasesTest(unittest.TestCase):
+    items = {i: {"shop": True, "name": f"Item {i}"} for i in (1, 2)}
+
+    def test_only_new_items_are_ticked(self):
+        p = h.Purchases()
+        self.assertEqual(p.update(None, self.items, 0), (set(), False))
+        self.assertEqual(p.update({"item 1", "unknown"}, self.items, 0), ({1}, False))
+        self.assertEqual(p.update({"item 1"}, self.items, 1), (set(), False))
+        self.assertEqual(p.update({"item 2"}, self.items, 2), ({2}, False))
+
+    def test_empty_bag_means_new_game_only_if_it_lasts(self):
+        p = h.Purchases()
+        p.update({"item 1"}, self.items, 0)
+        self.assertEqual(p.update(set(), self.items, 1), (set(), False))
+        self.assertEqual(p.update({"item 1"}, self.items, 2), (set(), False))
+        p.update(set(), self.items, 10)
+        self.assertEqual(p.update(set(), self.items, 16), (set(), True))
+        self.assertEqual(p.update({"item 1"}, self.items, 20), ({1}, False))
+
+    def test_unreadable_bag_keeps_the_game(self):
+        p = h.Purchases()
+        p.update({"item 1"}, self.items, 0)
+        p.update(set(), self.items, 1)
+        p.update(None, self.items, 3)
+        self.assertEqual(p.update(set(), self.items, 8), (set(), False))
+
+
+class ModTest(unittest.TestCase):
+    def test_archive_and_resource_round_trip(self):
+        parts = [(b"RED2", b"abc"), (b"DATA", b"x" * 33)]
+        self.assertEqual(m.blocks(m.resource(3, parts)), (3, parts))
+        with tempfile.TemporaryDirectory() as d:
+            files = {"a/b/one.vjs_c": b"1", "a/b/two.vxml_c": b"22", "c/one.vjs_c": b""}
+            m.write_vpk(Path(d) / "t.vpk", files)
+            pak = m.Vpk(Path(d) / "t.vpk")
+            self.assertEqual({n: pak.read(n) for n in pak.files}, files)
+
+
+def pack(raw):
+    """LZ4 block with no copies."""
+    n, head = len(raw), b""
+    if n >= 15:
+        head, n = b"\xff" * ((n - 15) // 255) + bytes([(n - 15) % 255]), 15
+    return bytes([n << 4]) + head + raw
+
+
+def build_file(heroes, root=b"LastUsedBuilds"):
+    names = b"\0".join([root, *(k.encode() for k in heroes)]) + b"\0"
+    first = names + b"\0" * (-len(names) % 4) + struct.pack("<I", len(heroes) + 1)
+    values, types = [0], [9, 9]
+    for n, build_id in enumerate(heroes.values(), 1):
+        values += [n, build_id] if build_id else [n]
+        types.append(11 if build_id else 15)
+    second = struct.pack("<2I", 1, len(heroes)) + b"\x01\0\0\0" + struct.pack(f"<{len(values)}i", *values) + bytes(types)
+    one, two = pack(first), pack(second)
+    head = bytearray(g.HEADER)
+    head[:4] = b"\x05\x33VK"
+    struct.pack_into("<I", head, 20, 1)
+    struct.pack_into("<4I", head, 28, len(names), 1, 0, len(types))
+    struct.pack_into("<10I", head, 72, len(first), len(one), len(second), len(two), 1, 0, len(values), 0, 0, 2)
+    return bytes(head) + one + two
+
+
+class GameBuildsTest(unittest.TestCase):
+    def test_lz4_copy_overlapping_itself(self):
+        self.assertEqual(g.lz4(b"\x24ab\x02\0\x10c", 11), b"ababababab" + b"c")
+
+    def test_last_build_of_each_hero(self):
+        data = build_file({"hero_astro": 906928, "hero_kali": 0, "hero_haze": 5})
+        self.assertEqual(g.last_used(data), {"hero_astro": 906928, "hero_haze": 5})
+
+    def test_unreadable_file_gives_nothing(self):
+        good = build_file({"hero_astro": 906928})
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "userdata/7/1422450/remote/cfg/cached_hero_builds.kv3"
+            path.parent.mkdir(parents=True)
+            with mock.patch.object(h, "steam_value", side_effect=lambda key, name: 7 if name == "ActiveUser" else d):
+                self.assertEqual(h.last_used_builds(), {})  # missing
+                for n in range(len(good)):
+                    path.write_bytes(good[:n])
+                    self.assertEqual(h.last_used_builds(), {}, n)
+                path.write_bytes(build_file({"hero_astro": 1}, b"Other"))
+                self.assertEqual(h.last_used_builds(), {})
+                path.write_bytes(good)
+                self.assertEqual(h.last_used_builds(), {"hero_astro": 906928})
+
+
+class FollowGameTest(unittest.TestCase):
+    def setUp(self):
+        self.app = a = h.App.__new__(h.App)  # no window
+        a.heroes = {14: {"class": "hero_astro"}, 10: {"class": "hero_haze"}}
+        a.builds = {n: {"id": n, "hero": hero} for n, hero in ((1, 14), (2, 14), (3, 10))}
+        a.current, a.owned, a.game_build, a.next_check, a.status = 1, {5}, None, 0, ""
+        a.save = a.fill_dialog = lambda: None
+        a.run = lambda work: work()()
+        self.clock = 0
+
+    def follow(self, build_id, hero=14, answer=None):
+        self.clock += 100
+        used = {"hero_astro": build_id, "hero_haze": build_id}
+        with mock.patch.object(h, "last_used_builds", return_value=used), \
+                mock.patch.object(h.time, "monotonic", return_value=self.clock), \
+                mock.patch.object(h, "load_build", side_effect=[answer]) as load:
+            self.app.follow_game(hero, self.clock)
+        return load.call_count
+
+    def test_same_hero_keeps_ticked_items_and_manual_choice(self):
+        self.follow(2)
+        self.assertEqual((self.app.current, self.app.owned), (2, {5}))
+        self.app.current = 1  # chosen by hand
+        self.follow(2)
+        self.assertEqual(self.app.current, 1)
+
+    def test_other_hero_starts_over(self):
+        self.follow(3, hero=10)
+        self.assertEqual((self.app.current, self.app.owned), (3, set()))
+
+    def test_new_build_is_downloaded(self):
+        self.assertEqual(self.follow(9, answer={"id": 9, "hero": 14}), 1)
+        self.assertEqual(self.app.current, 9)
+
+    def test_private_or_other_heros_build_is_refused(self):
+        for n, answer in ((8, ValueError()), (9, {"id": 9, "hero": 10})):
+            self.follow(n, answer=answer)
+            self.assertEqual((self.app.current, n in self.app.builds), (1, False))
+            self.assertIn("not available online", self.app.status)
+
+    def test_network_failure_is_retried(self):
+        self.follow(9, answer=OSError())
+        self.assertEqual(self.app.current, 1)
+        self.follow(9, answer={"id": 9, "hero": 14})
+        self.assertEqual((self.app.current, self.app.status), (9, ""))
+
+
+class ImagesTest(unittest.TestCase):
+    def test_only_missing_shop_images_are_saved(self):
+        raw = [{"id": i, "type": "upgrade", "class_name": str(i), "name": "x", "shopable": i != 5, "shop_image": f"u{i}"}
+               for i in range(1, 6)]
+        items, _ = h.parse_assets(raw, [])
+        items[6] = {"name": "old cache", "shop": True}
+        answers = {"u2": b"\x89PNG new", "u3": b"<html>", "u4": OSError()}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(h, "IMAGES", Path(d)), \
+                mock.patch.object(h, "download", side_effect=lambda url: self.answer(answers[url])):
+            (Path(d) / "1.png").write_bytes(b"old")
+            h.load_images(items)
+            self.assertEqual({p.name: p.read_bytes() for p in Path(d).iterdir()}, {"1.png": b"old", "2.png": b"\x89PNG new"})
+
+    @staticmethod
+    def answer(value):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
 class AdviceTest(unittest.TestCase):
     def test_upgrade_completes_its_component(self):
         self.assertEqual(h.next_item(BUILD, set(), ITEMS)[0]["id"], 1)
@@ -95,7 +274,7 @@ class AdviceTest(unittest.TestCase):
     def test_richest_enemy_decides(self):
         rich_gun = [{"hero": 10, "souls": 20000}, {"hero": 11, "souls": 5000}]
         rich_spirit = [{"hero": 10, "souls": 5000}, {"hero": 11, "souls": 20000}]
-        self.assertEqual(h.advise(BUILD, rich_gun, set(), ITEMS, HEROES)[1][0][0], 3)  # le build passe avant le moins cher
+        self.assertEqual(h.advise(BUILD, rich_gun, set(), ITEMS, HEROES)[1][0][0], 3)  # the build comes before the cheapest
         self.assertEqual(h.advise(BUILD, rich_spirit, set(), ITEMS, HEROES)[1][0][0], 4)
 
     def test_player_choice_and_owned_items_win(self):
@@ -104,6 +283,54 @@ class AdviceTest(unittest.TestCase):
 
     def test_no_known_enemy(self):
         self.assertEqual(h.advise(BUILD, [{"hero": 777, "souls": 1}], set(), ITEMS, HEROES), (None, []))
+
+
+class CounterTest(unittest.TestCase):
+    ITEMS = {**ITEMS, **{n: {"name": name, "cost": 3200, "slot": "vitality", "shop": True, "parts": []}
+                         for n, name in ((6, "Dispel Magic"), (7, "Knockdown"), (8, "Counterspell"))}}
+    HEROES = {n: {"name": f"H{n}", "gun": 0.15} for n in range(20, 26)}
+    LIFTS = {"Dispel Magic": {"20": 1.2, "21": 1.15, "22": 1.1}, "Knockdown": {"23": 2.3}, "Counterspell": {"24": 1.5}}
+
+    def tips(self, *heroes, owned=(), souls=None):
+        enemies = [{"hero": n, "souls": souls[k] if souls else None} for k, n in enumerate(heroes)]
+        return h.advise(BUILD, enemies, set(owned), self.ITEMS, self.HEROES, lifts=self.LIFTS)[1]
+
+    def test_shared_threat_beats_one_strong_hero(self):
+        item, why = self.tips(20, 21, 22, 23)[0]
+        self.assertEqual(item, 6)
+        self.assertIn("H20, H21, H22", why)
+        self.assertIn("early", why)
+
+    def test_second_counter_stays_visible(self):
+        self.assertEqual([i for i, _ in self.tips(20, 21, 22, 23, 24)][:2], [6, 8])
+        self.assertEqual(len(self.tips(20, 21, 22, 23, 24)), 3)
+
+    def test_one_clear_threat_is_enough_but_not_a_weak_one(self):
+        self.assertEqual(self.tips(23, 25)[0][0], 7)
+        self.assertNotIn("early", self.tips(23, 25)[0][1])
+        self.assertNotIn(6, [i for i, _ in self.tips(20, 25)])
+
+    def test_poor_enemy_is_not_worth_a_counter(self):
+        self.assertNotIn(7, [i for i, _ in self.tips(23, 25, souls=[2000, 20000])])
+
+    def test_counter_survives_a_small_soul_deficit(self):
+        self.assertEqual(self.tips(24, 25, souls=[9000, 11000])[0][0], 8)
+        self.assertEqual(self.tips(20, 21, 22, 25, souls=[9000, 9000, 9000, 13000])[0][0], 6)
+
+    def test_owned_counter_is_skipped_and_none_is_listed_twice(self):
+        self.assertNotIn(7, [i for i, _ in self.tips(23, 25, owned=[7])])
+        ids = [i for i, _ in self.tips(24, 25)]
+        self.assertEqual((ids[0], len(ids)), (8, len(set(ids))))
+
+    def test_lifts_from_api_rows_survive_the_cache(self):
+        rows = [{"item_id": i, "bucket": b, "matches": n} for i, b, n in
+                ((6, 20, 30), (1, 20, 70), (6, 21, 10), (1, 21, 90), (999, 21, 5000))]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(h, "COUNTERS", Path(d) / "c.json"), \
+                mock.patch.object(h, "download", return_value=json.dumps(rows).encode()) as get:
+            lifts = h.load_counters(self.ITEMS)
+            self.assertEqual(lifts, {"Dispel Magic": {"20": 1.5, "21": 0.5}})
+            self.assertEqual(h.load_counters(self.ITEMS), lifts)
+            self.assertEqual(get.call_count, 1)
 
 
 if __name__ == "__main__":

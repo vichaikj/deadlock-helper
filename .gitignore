@@ -1,7 +1,11 @@
 __pycache__/
-# Propres à chaque PC
-reglages.json
-reglages.bak
+# Specific to each PC
+settings.json
+settings.bak
 cache.json
 cache.bak
+counters.json
+counters.bak
 *.tmp
+purchase-mod.vpk
+images/
