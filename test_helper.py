@@ -6,8 +6,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import advice
+import data
 import game_builds as g
 import helper as h
+import live
 import purchase_mod as m
 
 ITEMS = {
@@ -39,7 +42,7 @@ class LogTest(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         self.path = Path(self.dir.name) / "console.log"
         self.path.write_text(line("friendly", [player(99, me=True)]), encoding="utf-8")
-        self.log = h.LiveLog(self.path)
+        self.log = live.LiveLog(self.path)
 
     def add(self, text, now=0):
         with open(self.path, "a", encoding="utf-8", newline="") as f:
@@ -88,7 +91,7 @@ class LogTest(unittest.TestCase):
 
     def test_souls(self):
         for text, want in (("741", 741), ("2.0k", 2000), ("12,5k", 12500), ("1,234", 1234), (None, None), ("?", None)):
-            self.assertEqual(h.parse_souls(text), want, text)
+            self.assertEqual(live.parse_souls(text), want, text)
 
 
     def test_items_from_both_panels(self):
@@ -139,14 +142,14 @@ class PurchasesTest(unittest.TestCase):
     items = {i: {"shop": True, "name": f"Item {i}"} for i in (1, 2)}
 
     def test_only_new_items_are_ticked(self):
-        p = h.Purchases()
+        p = live.Purchases()
         self.assertEqual(p.update(None, self.items, 0), (set(), False))
         self.assertEqual(p.update({"item 1", "unknown"}, self.items, 0), ({1}, False))
         self.assertEqual(p.update({"item 1"}, self.items, 1), (set(), False))
         self.assertEqual(p.update({"item 2"}, self.items, 2), ({2}, False))
 
     def test_empty_bag_means_new_game_only_if_it_lasts(self):
-        p = h.Purchases()
+        p = live.Purchases()
         p.update({"item 1"}, self.items, 0)
         self.assertEqual(p.update(set(), self.items, 1), (set(), False))
         self.assertEqual(p.update({"item 1"}, self.items, 2), (set(), False))
@@ -155,7 +158,7 @@ class PurchasesTest(unittest.TestCase):
         self.assertEqual(p.update({"item 1"}, self.items, 20), ({1}, False))
 
     def test_unreadable_bag_keeps_the_game(self):
-        p = h.Purchases()
+        p = live.Purchases()
         p.update({"item 1"}, self.items, 0)
         p.update(set(), self.items, 1)
         p.update(None, self.items, 3)
@@ -211,15 +214,15 @@ class GameBuildsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "userdata/7/1422450/remote/cfg/cached_hero_builds.kv3"
             path.parent.mkdir(parents=True)
-            with mock.patch.object(h, "steam_value", side_effect=lambda key, name: 7 if name == "ActiveUser" else d):
-                self.assertEqual(h.last_used_builds(), {})  # missing
+            with mock.patch.object(live, "steam_value", side_effect=lambda key, name: 7 if name == "ActiveUser" else d):
+                self.assertEqual(live.last_used_builds(), {})  # missing
                 for n in range(len(good)):
                     path.write_bytes(good[:n])
-                    self.assertEqual(h.last_used_builds(), {}, n)
+                    self.assertEqual(live.last_used_builds(), {}, n)
                 path.write_bytes(build_file({"hero_astro": 1}, b"Other"))
-                self.assertEqual(h.last_used_builds(), {})
+                self.assertEqual(live.last_used_builds(), {})
                 path.write_bytes(good)
-                self.assertEqual(h.last_used_builds(), {"hero_astro": 906928})
+                self.assertEqual(live.last_used_builds(), {"hero_astro": 906928})
 
 
 class FollowGameTest(unittest.TestCase):
@@ -227,7 +230,7 @@ class FollowGameTest(unittest.TestCase):
         self.app = a = h.App.__new__(h.App)  # no window
         a.heroes = {14: {"class": "hero_astro"}, 10: {"class": "hero_haze"}}
         a.builds = {n: {"id": n, "hero": hero} for n, hero in ((1, 14), (2, 14), (3, 10))}
-        a.log = h.LiveLog(None)
+        a.log = live.LiveLog(None)
         a.current, a.owned, a.game_build, a.next_check, a.status = 1, {5}, None, 0, ""
         a.save = a.fill_dialog = lambda: None
         a.run = lambda work: work()()
@@ -274,13 +277,13 @@ class ImagesTest(unittest.TestCase):
     def test_only_missing_shop_images_are_saved(self):
         raw = [{"id": i, "type": "upgrade", "class_name": str(i), "name": "x", "shopable": i != 5, "shop_image": f"u{i}"}
                for i in range(1, 6)]
-        items, _ = h.parse_assets(raw, [])
+        items, _ = data.parse_assets(raw, [])
         items[6] = {"name": "old cache", "shop": True}
         answers = {"u2": b"\x89PNG new", "u3": b"<html>", "u4": OSError()}
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(h, "IMAGES", Path(d)), \
-                mock.patch.object(h, "download", side_effect=lambda url: self.answer(answers[url])):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(data, "IMAGES", Path(d)), \
+                mock.patch.object(data, "download", side_effect=lambda url: self.answer(answers[url])):
             (Path(d) / "1.png").write_bytes(b"old")
-            h.load_images(items)
+            data.load_images(items)
             self.assertEqual({p.name: p.read_bytes() for p in Path(d).iterdir()}, {"1.png": b"old", "2.png": b"\x89PNG new"})
 
     @staticmethod
@@ -292,29 +295,29 @@ class ImagesTest(unittest.TestCase):
 
 class AdviceTest(unittest.TestCase):
     def test_upgrade_completes_its_component(self):
-        self.assertEqual(h.next_item(BUILD, set(), ITEMS)[0]["id"], 1)
-        self.assertEqual(h.next_item(BUILD, {1}, ITEMS)[0]["id"], 2)
-        self.assertIsNone(h.next_item(BUILD, {2}, ITEMS))
+        self.assertEqual(advice.next_item(BUILD, set(), ITEMS)[0]["id"], 1)
+        self.assertEqual(advice.next_item(BUILD, {1}, ITEMS)[0]["id"], 2)
+        self.assertIsNone(advice.next_item(BUILD, {2}, ITEMS))
 
     def test_component_is_deducted_from_price(self):
-        self.assertEqual(h.remaining_cost(2, set(), ITEMS), 3200)
-        self.assertEqual(h.remaining_cost(2, {1}, ITEMS), 2400)
+        self.assertEqual(advice.remaining_cost(2, set(), ITEMS), 3200)
+        self.assertEqual(advice.remaining_cost(2, {1}, ITEMS), 2400)
 
     def test_richest_enemy_decides(self):
         rich_gun = [{"hero": 10, "souls": 20000}, {"hero": 11, "souls": 5000}]
         rich_spirit = [{"hero": 10, "souls": 5000}, {"hero": 11, "souls": 20000}]
-        self.assertEqual(h.advise(BUILD, rich_gun, set(), ITEMS, HEROES)[1][0][0], 3)  # the build comes before the cheapest
-        self.assertEqual(h.advise(BUILD, rich_spirit, set(), ITEMS, HEROES)[1][0][0], 4)
+        self.assertEqual(advice.advise(BUILD, rich_gun, set(), ITEMS, HEROES)[1][0][0], 3)  # the build comes before the cheapest
+        self.assertEqual(advice.advise(BUILD, rich_spirit, set(), ITEMS, HEROES)[1][0][0], 4)
 
     def test_measured_damage_outweighs_the_estimate_once_there_is_enough(self):
         enemies = [{"hero": 11, "souls": None}]  # mostly spirit
-        tips = lambda taken, owned=(): [i for i, _ in h.advise(BUILD, enemies, set(owned), ITEMS, HEROES, taken)[1]]
+        tips = lambda taken, owned=(): [i for i, _ in advice.advise(BUILD, enemies, set(owned), ITEMS, HEROES, taken)[1]]
         self.assertEqual(tips((100, 100)), [4])
         self.assertEqual(tips((20000, 20000)), [3, 5])
         self.assertEqual(tips((20000, 20000), {3}), [5])
 
     def test_no_known_enemy(self):
-        self.assertEqual(h.advise(BUILD, [{"hero": 777, "souls": 1}], set(), ITEMS, HEROES), (None, []))
+        self.assertEqual(advice.advise(BUILD, [{"hero": 777, "souls": 1}], set(), ITEMS, HEROES), (None, []))
 
 
 class CounterTest(unittest.TestCase):
@@ -325,7 +328,7 @@ class CounterTest(unittest.TestCase):
 
     def tips(self, *heroes, owned=(), souls=None):
         enemies = [{"hero": n, "souls": souls[k] if souls else None} for k, n in enumerate(heroes)]
-        return h.advise(BUILD, enemies, set(owned), self.ITEMS, self.HEROES, lifts=self.LIFTS)[1]
+        return advice.advise(BUILD, enemies, set(owned), self.ITEMS, self.HEROES, lifts=self.LIFTS)[1]
 
     def test_shared_threat_beats_one_strong_hero(self):
         item, why = self.tips(20, 21, 22, 23)[0]
@@ -357,11 +360,11 @@ class CounterTest(unittest.TestCase):
     def test_lifts_from_api_rows_survive_the_cache(self):
         rows = [{"item_id": i, "bucket": b, "matches": n} for i, b, n in
                 ((6, 20, 30), (1, 20, 70), (6, 21, 10), (1, 21, 90), (999, 21, 5000))]
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(h, "COUNTERS", Path(d) / "c.json"), \
-                mock.patch.object(h, "download", return_value=json.dumps(rows).encode()) as get:
-            lifts = h.load_counters(self.ITEMS)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(data, "COUNTERS", Path(d) / "c.json"), \
+                mock.patch.object(data, "download", return_value=json.dumps(rows).encode()) as get:
+            lifts = data.load_counters(self.ITEMS)
             self.assertEqual(lifts, {"Dispel Magic": {"20": 1.5, "21": 0.5}})
-            self.assertEqual(h.load_counters(self.ITEMS), lifts)
+            self.assertEqual(data.load_counters(self.ITEMS), lifts)
             self.assertEqual(get.call_count, 1)
 
 

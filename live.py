@@ -1,0 +1,220 @@
+"""What the game writes on this PC: the match in console.log and the last builds used."""
+import json
+import re
+import struct
+import time
+from pathlib import Path
+
+import game_builds
+
+LIVE_TIMEOUT = 60  # the mod repeats its lines at least every 20 s
+
+
+def parse_souls(text):
+    m = re.fullmatch(r"([\d.,]+)\s*(k?)", re.sub(r"<[^>]*>", "", text or "").strip(), re.I)
+    if not m:
+        return None
+    try:
+        if m[2]:
+            return int(float(m[1].replace(",", ".")) * 1000)
+        return int(re.sub(r"[.,]", "", m[1]))
+    except ValueError:
+        return None
+
+
+def parse_clock(text):
+    if not re.fullmatch(r"\d+(:\d\d){1,2}", text or ""):
+        return None
+    total = 0
+    for part in text.split(":"):
+        total = total * 60 + int(part)
+    return total
+
+
+class LiveLog:
+    """Follows the [DMM-LIVE] (Deadlock Mod Manager's mod) and [DLH-ITEMS] and [DLH-DAMAGE] (purchase_mod.js) lines in console.log."""
+
+    TAG = "[DMM-LIVE] "
+    ITEMS_TAG = "[DLH-ITEMS] "
+    DAMAGE_TAG = "[DLH-DAMAGE] "
+
+    def __init__(self, path):
+        self.path = Path(path) if path else None
+        self.sides, self.clock, self.last_seen, self.partial = {}, None, None, b""
+        self.bags, self.unread = {}, 0  # panel -> (time, filled slots, item names)
+        self.forget_damage()
+        # Start from the end: old matches do not count, and the mod repeats itself anyway.
+        self.offset = self._size() or 0
+
+    def _size(self):
+        try:
+            return self.path.stat().st_size if self.path else None
+        except OSError:
+            return None
+
+    def poll(self, now=None):
+        size = self._size()
+        if size is None:
+            return
+        if size < self.offset:  # the game recreated its log
+            self.offset, self.partial = 0, b""
+        if size == self.offset:
+            return
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.offset)
+                data = f.read()
+        except OSError:
+            return
+        self.offset += len(data)
+        *lines, self.partial = (self.partial + data).split(b"\n")
+        for line in lines:
+            self._line(line.decode("utf-8", "replace"), time.monotonic() if now is None else now)
+
+    def _items_line(self, text, now):
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(msg, dict) and msg.get("v") == 2:
+            self.bags[msg.get("panel")] = (now, msg.get("slots") or 0, msg.get("names") or [])
+
+    def bag(self, now=None):
+        """Names of owned items, or None if the purchase mod is silent or reads no names."""
+        now = time.monotonic() if now is None else now
+        fresh = [(slots, names) for seen, slots, names in self.bags.values() if now - seen <= LIVE_TIMEOUT]
+        found = {n for _, names in fresh for n in names}
+        filled = sum(slots for slots, _ in fresh)
+        self.unread = max(0, filled - len(found))
+        # Filled but unreadable slots are not an empty inventory.
+        return None if not fresh or (filled and not found) else found
+
+    def forget_damage(self):
+        self.past, self.life = (0, 0), (0, 0)  # (bullet damage, total damage)
+
+    def _damage_line(self, text):
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            return
+        # When dead, the report may show the teammate you are watching.
+        if not isinstance(msg, dict) or msg.get("v") != 1 or msg.get("dead"):
+            return
+        weapon, spirit, total = (msg.get(k) or 0 for k in ("weapon", "spirit", "total"))
+        if not total or not weapon + spirit:
+            return
+        if total < self.life[1] / 2:  # the report starts over with each life
+            self.past = self.taken()
+        self.life = total * weapon / (weapon + spirit), total
+
+    def taken(self):
+        """(bullet damage, total damage) you took this match, (0, 0) if nothing was read."""
+        return self.past[0] + self.life[0], self.past[1] + self.life[1]
+
+    def _line(self, line, now):
+        start = line.find(self.DAMAGE_TAG)
+        if start >= 0:
+            return self._damage_line(line[start + len(self.DAMAGE_TAG):])
+        start = line.find(self.ITEMS_TAG)
+        if start >= 0:
+            return self._items_line(line[start + len(self.ITEMS_TAG):], now)
+        start = line.find(self.TAG)
+        if start < 0:
+            return
+        try:
+            msg = json.loads(line[start + len(self.TAG):])
+        except ValueError:
+            return
+        if not isinstance(msg, dict) or msg.get("v") != 2:
+            return
+        clock = parse_clock(msg.get("clock"))
+        if clock is not None:
+            if self.clock is not None and clock < self.clock - 30:
+                self.sides = {}  # new match
+                self.forget_damage()
+            self.clock = clock
+        self.sides[msg.get("side")] = msg.get("players") or []
+        self.last_seen = now
+
+    def state(self, now=None, heroes=None):
+        """{"me", "enemies", "clock"} if a match is in progress and your team is identified."""
+        now = time.monotonic() if now is None else now
+        if self.last_seen is None or now - self.last_seen > LIVE_TIMEOUT:
+            return None
+        # "friendly" is a fixed slot in the game, not your team: look for the local player.
+        mine = next((s for s, ps in self.sides.items() if any(p.get("me") for p in ps)), None)
+        if mine is None:
+            return None
+        # The mod often leaves "hid" empty: the hero is then found by name.
+        # shortcut: English names only; query the API in the game's language if it is no longer in English.
+        ids = {v["name"].lower(): k for k, v in (heroes or {}).items()}
+
+        def hero(p):
+            return p.get("hid") or ids.get((p.get("hn") or "").lower())
+        me = next(p for p in self.sides[mine] if p.get("me"))
+        enemies = [
+            {"hero": hero(p), "souls": parse_souls(p.get("s"))}
+            for s, ps in self.sides.items() if s != mine
+            for p in ps if hero(p)
+        ]
+        return {"me": hero(me), "enemies": enemies, "clock": self.clock}
+
+
+class Purchases:
+    """Turns the inventory read on screen into items to tick.
+
+    Only what just appeared is ticked: a sold item stays ticked, otherwise the build
+    would suggest it again, and an item unticked by hand stays unticked.
+    """
+
+    def __init__(self):
+        self.last, self.empty_since, self.unknown = set(), None, 0
+
+    def update(self, bag, items, now):
+        """Returns (items to tick, new match?)."""
+        if bag is None:
+            self.empty_since, self.unknown = None, 0
+            return set(), False
+        # shortcut: English names only; query the API in the game's language if it is no longer in English.
+        held = {i for i, v in items.items() if v["shop"] and v["name"].lower() in bag}
+        self.unknown = len(bag) - len(held)
+        if bag:
+            self.empty_since = None
+            new, self.last = held - self.last, held
+            return new, False
+        if self.last:
+            # An inventory empty for more than 5 s is a new match, not just a refresh.
+            self.empty_since = now if self.empty_since is None else self.empty_since
+            if now - self.empty_since > 5:
+                self.last, self.empty_since = set(), None
+                return set(), True
+        return set(), False
+
+
+def steam_value(key, name):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam" + key) as k:
+        return winreg.QueryValueEx(k, name)[0]
+
+
+def last_used_builds():
+    """{hero class name: build ID} for the signed-in Steam account, empty if it cannot be read."""
+    try:
+        user = steam_value(r"\ActiveProcess", "ActiveUser")
+        path = Path(steam_value("", "SteamPath")) / f"userdata/{user}/1422450/remote/cfg/cached_hero_builds.kv3"
+        return game_builds.last_used(path.read_bytes())
+    except (OSError, ValueError, IndexError, StopIteration, struct.error):
+        return {}
+
+
+def find_log():
+    try:
+        steam = Path(steam_value("", "SteamPath"))
+        vdf = (steam / "steamapps/libraryfolders.vdf").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for p in re.findall(r'"path"\s+"([^"]+)"', vdf):
+        game = Path(p.replace("\\\\", "\\")) / "steamapps/common/Deadlock/game/citadel"
+        if game.is_dir():
+            return game / "console.log"
+    return None
