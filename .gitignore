@@ -1,0 +1,7 @@
+__pycache__/
+# Propres à chaque PC
+reglages.json
+reglages.bak
+cache.json
+cache.bak
+*.tmp
