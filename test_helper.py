@@ -107,6 +107,34 @@ class LogTest(unittest.TestCase):
         self.assertEqual(self.log.unread, 1)
 
 
+    def hurt(self, weapon, spirit, total, **more):
+        self.add("x [DLH-DAMAGE] " + json.dumps({"v": 1, "dead": False, "weapon": weapon, "spirit": spirit,
+                                                 "total": total, **more}) + "\n")
+        return self.log.taken()
+
+    def test_damage_adds_up_over_lives(self):
+        self.assertEqual(self.log.taken(), (0, 0))
+        self.assertEqual(self.hurt(50, 50, 400), (200, 400))
+        self.assertEqual(self.hurt(75, 25, 1000), (750, 1000))  # same life
+        self.assertEqual(self.hurt(0, 100, 100), (750, 1100))  # next life
+        self.log.forget_damage()
+        self.assertEqual(self.log.taken(), (0, 0))
+
+    def test_unusable_damage_is_ignored(self):
+        self.hurt(50, 50, 400)
+        self.assertEqual(self.hurt(100, 0, 900, dead=True), (200, 400))
+        self.assertEqual(self.hurt(None, None, None), (200, 400))
+        self.assertEqual(self.hurt(0, 0, 0), (200, 400))
+        self.add("[DLH-DAMAGE] {oops\n[DLH-DAMAGE] []\n")
+        self.assertEqual(self.log.taken(), (200, 400))
+
+    def test_new_match_forgets_damage(self):
+        self.add(line("friendly", [player(14, me=True)], "30:00"))
+        self.hurt(50, 50, 400)
+        self.add(line("friendly", [player(14, me=True)], "0:05"))
+        self.assertEqual(self.log.taken(), (0, 0))
+
+
 class PurchasesTest(unittest.TestCase):
     items = {i: {"shop": True, "name": f"Item {i}"} for i in (1, 2)}
 
@@ -199,6 +227,7 @@ class FollowGameTest(unittest.TestCase):
         self.app = a = h.App.__new__(h.App)  # no window
         a.heroes = {14: {"class": "hero_astro"}, 10: {"class": "hero_haze"}}
         a.builds = {n: {"id": n, "hero": hero} for n, hero in ((1, 14), (2, 14), (3, 10))}
+        a.log = h.LiveLog(None)
         a.current, a.owned, a.game_build, a.next_check, a.status = 1, {5}, None, 0, ""
         a.save = a.fill_dialog = lambda: None
         a.run = lambda work: work()()
@@ -277,9 +306,12 @@ class AdviceTest(unittest.TestCase):
         self.assertEqual(h.advise(BUILD, rich_gun, set(), ITEMS, HEROES)[1][0][0], 3)  # the build comes before the cheapest
         self.assertEqual(h.advise(BUILD, rich_spirit, set(), ITEMS, HEROES)[1][0][0], 4)
 
-    def test_player_choice_and_owned_items_win(self):
-        enemies = [{"hero": 11, "souls": None}]
-        self.assertEqual([i for i, _ in h.advise(BUILD, enemies, {3}, ITEMS, HEROES, "gun")[1]], [5])
+    def test_measured_damage_outweighs_the_estimate_once_there_is_enough(self):
+        enemies = [{"hero": 11, "souls": None}]  # mostly spirit
+        tips = lambda taken, owned=(): [i for i, _ in h.advise(BUILD, enemies, set(owned), ITEMS, HEROES, taken)[1]]
+        self.assertEqual(tips((100, 100)), [4])
+        self.assertEqual(tips((20000, 20000)), [3, 5])
+        self.assertEqual(tips((20000, 20000), {3}), [5])
 
     def test_no_known_enemy(self):
         self.assertEqual(h.advise(BUILD, [{"hero": 777, "souls": 1}], set(), ITEMS, HEROES), (None, []))

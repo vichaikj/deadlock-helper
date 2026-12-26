@@ -35,6 +35,8 @@ ANTI = {
     "spirit": ["Spirit Shielding", "Spirit Resilience", "Counterspell", "Spellbreaker"],
 }
 LABEL = {"gun": "bullet", "spirit": "spirit"}
+# shortcut: a guess. Damage taken at which the measurement weighs as much as the estimate; tune if advice reacts too slowly.
+TRUST_DAMAGE = 2000
 # Items that answer a specific threat. The heroes concerned come from real purchases (counter_lifts).
 COUNTER = {
     "Dispel Magic": "damage over time and debuffs",
@@ -260,18 +262,17 @@ def counter_tips(known, weights, done, by_name, heroes, lifts):
     return [f[1:] for f in sorted(found, reverse=True)[:2]]
 
 
-def advise(build, enemies, owned, items, heroes, focus="auto", lifts=None):
-    """Returns (bullet share, [(item_id, reason)]). enemies: [{"hero", "souls"}]."""
+def advise(build, enemies, owned, items, heroes, taken=(0, 0), lifts=None):
+    """Returns (enemies' bullet share, [(item_id, reason)]). enemies: [{"hero", "souls"}]; taken: LiveLog.taken()."""
     known = [e for e in enemies if e["hero"] in heroes]
     if not known:
         return None, []
     use_souls = all(e.get("souls") for e in known)
     weights = [e["souls"] if use_souls else 1 for e in known]
     gun = sum(w * heroes[e["hero"]]["gun"] for w, e in zip(weights, known)) / sum(weights)
-    if focus in LABEL:
-        shares = {k: float(k == focus) for k in LABEL}
-    else:
-        shares = {"gun": gun, "spirit": 1 - gun}
+    bullets, total = taken
+    share = (gun * TRUST_DAMAGE + bullets) / (TRUST_DAMAGE + total)
+    shares = {"gun": share, "spirit": 1 - share}
 
     done = covered(owned, items)
     in_build = {m["id"] for c in build["categories"] for m in c["mods"]}
@@ -319,15 +320,17 @@ def parse_clock(text):
 
 
 class LiveLog:
-    """Follows the [DMM-LIVE] (Deadlock Mod Manager's mod) and [DLH-ITEMS] (purchase_mod.js) lines in console.log."""
+    """Follows the [DMM-LIVE] (Deadlock Mod Manager's mod) and [DLH-ITEMS] and [DLH-DAMAGE] (purchase_mod.js) lines in console.log."""
 
     TAG = "[DMM-LIVE] "
     ITEMS_TAG = "[DLH-ITEMS] "
+    DAMAGE_TAG = "[DLH-DAMAGE] "
 
     def __init__(self, path):
         self.path = Path(path) if path else None
         self.sides, self.clock, self.last_seen, self.partial = {}, None, None, b""
         self.bags, self.unread = {}, 0  # panel -> (time, filled slots, item names)
+        self.forget_damage()
         # Start from the end: old matches do not count, and the mod repeats itself anyway.
         self.offset = self._size() or 0
 
@@ -374,7 +377,32 @@ class LiveLog:
         # Filled but unreadable slots are not an empty inventory.
         return None if not fresh or (filled and not found) else found
 
+    def forget_damage(self):
+        self.past, self.life = (0, 0), (0, 0)  # (bullet damage, total damage)
+
+    def _damage_line(self, text):
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            return
+        # When dead, the report may show the teammate you are watching.
+        if not isinstance(msg, dict) or msg.get("v") != 1 or msg.get("dead"):
+            return
+        weapon, spirit, total = (msg.get(k) or 0 for k in ("weapon", "spirit", "total"))
+        if not total or not weapon + spirit:
+            return
+        if total < self.life[1] / 2:  # the report starts over with each life
+            self.past = self.taken()
+        self.life = total * weapon / (weapon + spirit), total
+
+    def taken(self):
+        """(bullet damage, total damage) you took this match, (0, 0) if nothing was read."""
+        return self.past[0] + self.life[0], self.past[1] + self.life[1]
+
     def _line(self, line, now):
+        start = line.find(self.DAMAGE_TAG)
+        if start >= 0:
+            return self._damage_line(line[start + len(self.DAMAGE_TAG):])
         start = line.find(self.ITEMS_TAG)
         if start >= 0:
             return self._items_line(line[start + len(self.ITEMS_TAG):], now)
@@ -391,6 +419,7 @@ class LiveLog:
         if clock is not None:
             if self.clock is not None and clock < self.clock - 30:
                 self.sides = {}  # new match
+                self.forget_damage()
             self.clock = clock
         self.sides[msg.get("side")] = msg.get("players") or []
         self.last_seen = now
@@ -483,7 +512,6 @@ def find_log():
 
 BG, CARD, RAISED, FG, DIM, ACCENT = "#15171c", "#20242c", "#363d4a", "#ece7dc", "#969ba6", "#e0a84f"
 SLOT = {"weapon": "#e39a4b", "vitality": "#7fc95f", "spirit": "#b78af0"}
-FOCUS = {"auto": "Auto", "gun": "Bullets", "spirit": "Spirit"}
 # Windows key codes. Without F7 (Deadlock console) or F12 (reserved by Windows).
 KEYS = {"None": None, "F6": 0x75, "F8": 0x77, "F9": 0x78, "F10": 0x79, "F11": 0x7A, "Insert": 0x2D, "End": 0x23}
 
@@ -531,7 +559,6 @@ class App:
         self.enemies = s.get("enemies", [])
         self.owned = set(s.get("owned", []))
         self.clock = s.get("clock")
-        self.focus = s.get("focus", "auto")
         self.key = s.get("key", "F8")
         self.items, self.heroes, self.lifts = {}, {}, {}
         self.icons, self.images_ready = {}, False
@@ -662,7 +689,7 @@ class App:
     def save(self):
         write_json(SETTINGS, {
             "builds": self.builds, "current": self.current, "enemies": self.enemies,
-            "owned": sorted(self.owned), "clock": self.clock, "focus": self.focus, "key": self.key,
+            "owned": sorted(self.owned), "clock": self.clock, "key": self.key,
             "pos": [self.root.winfo_x(), self.root.winfo_y()],
         })
 
@@ -723,6 +750,7 @@ class App:
 
     def new_game(self):
         self.owned, self.purchases = set(), Purchases()  # what you are carrying will be ticked again
+        self.log.forget_damage()
         self.save()
 
     def make_mod(self):
@@ -773,7 +801,9 @@ class App:
 
     def draw(self, live):
         enemies = live["enemies"] if live and live["enemies"] else [{"hero": h, "souls": None} for h in self.enemies]
-        key = repr((live and live["me"], bool(live), enemies, self.current, sorted(self.owned), self.focus,
+        taken = self.log.taken()
+        share = f"{taken[0] / taken[1]:.0%} bullet, {1 - taken[0] / taken[1]:.0%} spirit" if taken[1] else ""
+        key = repr((live and live["me"], bool(live), enemies, self.current, sorted(self.owned), share, taken[1] // 500,
                     self.show_options, self.folded, self.status, self.key, self.key_error, len(self.items),
                     self.bag is None, self.log.unread + self.purchases.unknown, self.mod_outdated,
                     self.builds.get(self.current), self.images_ready, bool(self.lifts)))
@@ -835,7 +865,7 @@ class App:
         if self.folded:
             return
 
-        gun, tips = advise(build, enemies, self.owned, self.items, self.heroes, self.focus, self.lifts)
+        gun, tips = advise(build, enemies, self.owned, self.items, self.heroes, taken, self.lifts)
         card = tk.Frame(f, bg=CARD, padx=8, pady=6)
         card.pack(fill="x", pady=(6, 0))
         text(card, "SUGGESTED DEFENSE", DIM, 8)
@@ -845,7 +875,8 @@ class App:
             ranked = sorted((e for e in enemies if e["hero"] in self.heroes), key=lambda e: -(e["souls"] or 0))
             text(card, " · ".join(self.heroes[e["hero"]]["name"] + (f" {e['souls'] / 1000:.1f}k" if e["souls"] else "")
                                   for e in ranked))
-            text(card, f"Enemies: about {gun:.0%} bullet, {1 - gun:.0%} spirit (estimate)", DIM)
+            text(card, f"You took: {share} (measured)" if share else "You took: not read yet, using the estimate", DIM)
+            text(card, f"Enemy team: about {gun:.0%} bullet, {1 - gun:.0%} spirit (estimate)", DIM)
             for item_id, why in tips:
                 row = tk.Frame(card, bg=CARD)
                 row.pack(fill="x", pady=(3, 0))
@@ -855,13 +886,6 @@ class App:
                 text(card, why, DIM, 8)
             if not tips:
                 text(card, "All suggested items are bought.")
-            row = tk.Frame(card, bg=CARD)
-            row.pack(fill="x", pady=(5, 0))
-            text(row, "I mostly take:", DIM, side="left", fill="none")
-            for k, label in FOCUS.items():
-                tk.Button(row, text=label, command=lambda k=k: self.set_focus(k), relief="flat", bd=0, padx=6,
-                          bg=ACCENT if k == self.focus else BG, fg=BG if k == self.focus else FG,
-                          takefocus=0, font=("Segoe UI", 8)).pack(side="left", padx=2)
 
         hero = self.heroes.get(build["hero"], {}).get("name", "?")
         text(f, f"{hero} · {build['name']}", ACCENT, 9, True, pady=(6, 0))
@@ -896,10 +920,6 @@ class App:
             text(f, "● Purchases detected", SLOT["vitality"], 8)
         if KEYS.get(self.key) and not self.key_error:
             text(f, f"{self.key}: show or hide", DIM, 8)
-
-    def set_focus(self, k):
-        self.focus = k
-        self.save()
 
     def flip_options(self):
         self.show_options = not self.show_options

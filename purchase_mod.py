@@ -1,4 +1,4 @@
-"""Builds purchase-mod.vpk, the small interface mod that writes your items to console.log.
+"""Builds purchase-mod.vpk, the small interface mod that writes your items and the damage you take to console.log.
 
 It is built from your Deadlock installation, without modifying any game file.
 """
