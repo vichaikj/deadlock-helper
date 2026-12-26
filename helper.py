@@ -15,7 +15,7 @@ from http.client import HTTPException
 
 import purchase_mod
 from advice import advise, covered, next_item, remaining_cost
-from data import HERE, IMAGES, load_assets, load_build, load_counters, load_images, read_json, write_json
+from data import HERE, IMAGES, load_assets, load_build, load_images, load_matchups, read_json, write_json
 from live import LiveLog, Purchases, Recorder, find_log, last_used_builds
 
 SETTINGS = HERE / "settings.json"
@@ -72,7 +72,8 @@ class App:
         self.owned = set(s.get("owned", []))
         self.clock = s.get("clock")
         self.key = s.get("key", "F8")
-        self.items, self.heroes, self.lifts = {}, {}, {}
+        self.items, self.heroes = {}, {}
+        self.matchups, self.asked = {}, set()  # hero, or None for all heroes -> data.matchups()
         self.icons, self.images_ready = {}, False
         self.show_options = self.folded = False
         self.status, self.drawn, self.dialog = "Loading…", None, None
@@ -150,14 +151,13 @@ class App:
             self.set_status("Build not refreshed: using the local copy." if failed else "")
             self.save()
             self.run(self.load_icons, items)
-            self.run(self.load_lifts, items)
         return apply
 
-    def load_lifts(self, items):
-        lifts = load_counters(items)
+    def load_matchups(self, hero):
+        found = load_matchups(self.items, hero)
 
         def apply():
-            self.lifts = lifts
+            self.matchups[hero] = found
         return apply
 
     def load_icons(self, items):
@@ -308,6 +308,10 @@ class App:
             elif bought - self.owned:
                 self.owned |= bought
                 self.save()
+            for hero in (self.builds.get(self.current, {}).get("hero"), None):
+                if hero not in self.asked:
+                    self.asked.add(hero)
+                    self.run(self.load_matchups, hero)
         if live:
             taken = self.log.taken()
             self.recorder.add({**live, "build": self.current, "owned": sorted(self.owned),
@@ -327,7 +331,8 @@ class App:
         key = repr((me, bool(live), enemies, self.current, sorted(self.owned), share, taken[1] // 500,
                     self.show_options, self.folded, self.status, self.key, self.key_error, len(self.items),
                     self.bag is None, self.log.unread + self.purchases.unknown, self.mod_outdated,
-                    self.builds.get(self.current), self.images_ready, bool(self.lifts)))
+                    self.builds.get(self.current), self.images_ready,
+                    [hero for hero, found in self.matchups.items() if found]))
         if key == self.drawn:
             return
         self.drawn = key
@@ -386,10 +391,11 @@ class App:
         if self.folded:
             return
 
-        gun, tips = advise(build, enemies, self.owned, self.items, self.heroes, taken, self.lifts)
+        gun, tips = advise(build, enemies, self.owned, self.items, self.heroes, taken,
+                           self.matchups.get(build["hero"]), self.matchups.get(None))
         card = tk.Frame(f, bg=CARD, padx=8, pady=6)
         card.pack(fill="x", pady=(6, 0))
-        text(card, "SUGGESTED DEFENSE", DIM, 8)
+        text(card, "SUGGESTED FOR THIS MATCH", DIM, 8)
         if gun is None:
             text(card, "Choose the enemies in Settings, or start a match with the Live mod.")
         else:
@@ -398,15 +404,18 @@ class App:
                                   for e in ranked))
             text(card, f"You took: {share} (measured)" if share else "You took: not read yet, using the estimate", DIM)
             text(card, f"Enemy team: about {gun:.0%} bullet, {1 - gun:.0%} spirit (estimate)", DIM)
+            if not (self.matchups.get(build["hero"]) and self.matchups.get(None)):
+                text(card, "Match statistics incomplete (loading or offline): partial advice.", DIM)
             for item_id, why in tips:
                 row = tk.Frame(card, bg=CARD)
                 row.pack(fill="x", pady=(3, 0))
                 button(row, "Bought", lambda i=item_id: self.toggle(i))
-                text(row, f" {self.items[item_id]['name']} · {self.items[item_id]['cost']}", SLOT["vitality"], 10, True
+                text(row, f" {self.items[item_id]['name']} · {remaining_cost(item_id, self.owned, self.items)}",
+                     SLOT.get(self.items[item_id]["slot"], FG), 10, True
                      ).configure(image=self.icon(item_id, 28), compound="left")
                 text(card, why, DIM, 8)
             if not tips:
-                text(card, "All suggested items are bought.")
+                text(card, "Nothing stands out: follow your build.")
 
         hero = self.heroes.get(build["hero"], {}).get("name", "?")
         text(f, f"{hero} · {build['name']}", ACCENT, 9, True, pady=(6, 0))

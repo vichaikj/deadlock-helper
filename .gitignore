@@ -6,6 +6,7 @@ cache.json
 cache.bak
 counters.json
 counters.bak
+counters/
 *.tmp
 purchase-mod.vpk
 images/

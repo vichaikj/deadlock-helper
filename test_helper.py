@@ -1,5 +1,6 @@
 """Tests without network or window: python test_helper.py"""
 import json
+import os
 import struct
 import tempfile
 import unittest
@@ -351,69 +352,99 @@ class AdviceTest(unittest.TestCase):
         self.assertEqual(advice.remaining_cost(2, set(), ITEMS), 3200)
         self.assertEqual(advice.remaining_cost(2, {1}, ITEMS), 2400)
 
-    def test_richest_enemy_decides(self):
-        rich_gun = [{"hero": 10, "souls": 20000}, {"hero": 11, "souls": 5000}]
-        rich_spirit = [{"hero": 10, "souls": 5000}, {"hero": 11, "souls": 20000}]
-        self.assertEqual(advice.advise(BUILD, rich_gun, set(), ITEMS, HEROES)[1][0][0], 3)  # the build comes before the cheapest
-        self.assertEqual(advice.advise(BUILD, rich_spirit, set(), ITEMS, HEROES)[1][0][0], 4)
+    def tips(self, enemies, owned=(), **more):
+        return [i for i, _ in advice.advise(BUILD, enemies, set(owned), ITEMS, HEROES, **more)[1]]
+
+    def test_richest_enemy_decides_even_without_statistics(self):
+        gun, spirit = {"hero": 10, "souls": 20000}, {"hero": 11, "souls": 20000}
+        self.assertEqual(set(self.tips([gun, {**spirit, "souls": 5000}])), {3, 5})
+        self.assertEqual(self.tips([{**gun, "souls": 5000}, spirit]), [4])
 
     def test_measured_damage_outweighs_the_estimate_once_there_is_enough(self):
         enemies = [{"hero": 11, "souls": None}]  # mostly spirit
-        tips = lambda taken, owned=(): [i for i, _ in advice.advise(BUILD, enemies, set(owned), ITEMS, HEROES, taken)[1]]
-        self.assertEqual(tips((100, 100)), [4])
-        self.assertEqual(tips((20000, 20000)), [3, 5])
-        self.assertEqual(tips((20000, 20000), {3}), [5])
+        self.assertEqual(self.tips(enemies, taken=(100, 100)), [4])
+        self.assertEqual(set(self.tips(enemies, taken=(20000, 20000))), {3, 5})
+        self.assertEqual(self.tips(enemies, taken=(20000, 20000), owned={3}), [5])
+        self.assertEqual(self.tips(enemies, taken=(10000, 20000)), [])
 
     def test_no_known_enemy(self):
         self.assertEqual(advice.advise(BUILD, [{"hero": 777, "souls": 1}], set(), ITEMS, HEROES), (None, []))
 
+    def test_one_unknown_soul_count_keeps_the_others(self):
+        self.assertEqual(advice.weigh([{"souls": 30000}, {"souls": 10000}, {"souls": None}]), [1.5, 0.5, 1])
+        self.assertEqual(advice.weigh([{"souls": None}, {"souls": 0}]), [1, 1])
 
-class CounterTest(unittest.TestCase):
-    ITEMS = {**ITEMS, **{n: {"name": name, "cost": 3200, "slot": "vitality", "shop": True, "parts": []}
-                         for n, name in ((6, "Dispel Magic"), (7, "Knockdown"), (8, "Counterspell"))}}
-    HEROES = {n: {"name": f"H{n}", "gun": 0.15} for n in range(20, 26)}
-    LIFTS = {"Dispel Magic": {"20": 1.2, "21": 1.15, "22": 1.1}, "Knockdown": {"23": 2.3}, "Counterspell": {"24": 1.5}}
 
-    def tips(self, *heroes, owned=(), souls=None):
+class MatchupTest(unittest.TestCase):
+    ITEMS = {**ITEMS, 6: {"name": "Knockdown", "cost": 3200, "slot": "spirit", "shop": True, "parts": []},
+             7: {"name": "Decay", "cost": 3200, "slot": "spirit", "shop": True, "parts": []},
+             8: {"name": "upgrade_snow_day", "cost": 800, "slot": "spirit", "shop": True, "parts": []},
+             9: {"name": "Shrink Ray", "cost": 9999, "slot": "spirit", "shop": True, "parts": []}}
+    HEROES = {n: {"name": f"H{n}", "gun": 0.3} for n in (20, 21, 22)}  # no damage type stands out
+
+    @staticmethod
+    def stats(**items):
+        """i6=(buys, {enemy: (lift, win)})"""
+        return {int(k[1:]): {"buys": buys, "vs": {e: (10 ** 6, *v) for e, v in vs.items()}} for k, (buys, vs) in items.items()}
+
+    def advise(self, mine, *heroes, owned=(), souls=None, everyone=None):
         enemies = [{"hero": n, "souls": souls[k] if souls else None} for k, n in enumerate(heroes)]
-        return advice.advise(BUILD, enemies, set(owned), self.ITEMS, self.HEROES, lifts=self.LIFTS)[1]
+        return advice.advise(BUILD, enemies, set(owned), self.ITEMS, self.HEROES, mine=mine, everyone=everyone)[1]
 
-    def test_shared_threat_beats_one_strong_hero(self):
-        item, why = self.tips(20, 21, 22, 23)[0]
-        self.assertEqual(item, 6)
-        self.assertIn("H20, H21, H22", why)
-        self.assertIn("early", why)
+    def ids(self, *args, **more):
+        return [i for i, _ in self.advise(*args, **more)]
 
-    def test_second_counter_stays_visible(self):
-        self.assertEqual([i for i, _ in self.tips(20, 21, 22, 23, 24)][:2], [6, 8])
-        self.assertEqual(len(self.tips(20, 21, 22, 23, 24)), 3)
+    def test_wins_and_purchases_both_count(self):
+        mine = self.stats(i1=(10 ** 6, {20: (1, 0)}), i6=(10 ** 6, {20: (2.7, 1)}), i3=(10 ** 6, {20: (1, 4)}), i4=(10 ** 6, {20: (2.7, -1)}))
+        self.assertEqual(self.ids(mine, 20), [3, 6])  # often bought but losing: not suggested
+        self.assertIn("against H20: airborne enemies", self.advise(mine, 20)[1][1])
+        self.assertIn("2.7x as often against H20 (not in build)", self.advise(mine, 20)[1][1])
 
-    def test_one_clear_threat_is_enough_but_not_a_weak_one(self):
-        self.assertEqual(self.tips(23, 25)[0][0], 7)
-        self.assertNotIn("early", self.tips(23, 25)[0][1])
-        self.assertNotIn(6, [i for i, _ in self.tips(20, 25)])
+    def test_item_your_hero_never_buys_is_skipped_unless_in_the_build(self):
+        vs = {20: (1.5, 5)}
+        self.assertEqual(self.ids(self.stats(i1=(10 ** 6, {}), i7=(3000, vs), i6=(20000, vs), i3=(3000, vs)), 20), [6, 3])
 
-    def test_poor_enemy_is_not_worth_a_counter(self):
-        self.assertNotIn(7, [i for i, _ in self.tips(23, 25, souls=[2000, 20000])])
+    def test_event_and_street_brawl_items_are_never_suggested(self):
+        vs = {20: (3, 9)}
+        self.assertEqual(self.ids(self.stats(i6=(10 ** 6, vs), i8=(10 ** 6, vs), i9=(10 ** 6, vs)), 20), [6])
 
-    def test_counter_survives_a_small_soul_deficit(self):
-        self.assertEqual(self.tips(24, 25, souls=[9000, 11000])[0][0], 8)
-        self.assertEqual(self.tips(20, 21, 22, 25, souls=[9000, 9000, 9000, 13000])[0][0], 6)
+    def test_rich_enemy_matters_more(self):
+        mine = self.stats(i6=(10 ** 6, {20: (1, 2)}), i3=(10 ** 6, {21: (1, 2)}))
+        self.assertEqual(self.ids(mine, 20, 21, souls=[30000, 10000]), [6])
+        self.assertEqual(self.ids(mine, 20, 21, souls=[10000, 30000]), [3])
 
-    def test_owned_counter_is_skipped_and_none_is_listed_twice(self):
-        self.assertNotIn(7, [i for i, _ in self.tips(23, 25, owned=[7])])
-        ids = [i for i, _ in self.tips(24, 25)]
-        self.assertEqual((ids[0], len(ids)), (8, len(set(ids))))
+    def test_owned_item_is_skipped(self):
+        self.assertEqual(self.ids(self.stats(i6=(10 ** 6, {20: (1, 5)})), 20, owned=[6]), [])
 
-    def test_lifts_from_api_rows_survive_the_cache(self):
-        rows = [{"item_id": i, "bucket": b, "matches": n} for i, b, n in
-                ((6, 20, 30), (1, 20, 70), (6, 21, 10), (1, 21, 90), (999, 21, 5000))]
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(data, "COUNTERS", Path(d) / "c.json"), \
-                mock.patch.object(data, "download", return_value=json.dumps(rows).encode()) as get:
-            lifts = data.load_counters(self.ITEMS)
-            self.assertEqual(lifts, {"Dispel Magic": {"20": 1.5, "21": 0.5}})
-            self.assertEqual(data.load_counters(self.ITEMS), lifts)
+    def test_few_purchases_lean_on_all_heroes(self):
+        mine, everyone = {6: {"buys": 10 ** 6, "vs": {20: (100, 1, 30)}}}, self.stats(i6=(10 ** 6, {20: (1, 0)}))
+        self.assertEqual(self.ids(mine, 20, everyone=everyone), [])
+        self.assertEqual(self.ids(mine, 20, everyone=self.stats(i6=(10 ** 6, {20: (1, 3)}))), [6])
+
+
+class MatchupDataTest(unittest.TestCase):
+    ROWS = [{"item_id": i, "bucket": b, "matches": n, "wins": w} for i, b, n, w in
+            ((6, 20, 30, 24), (1, 20, 70, 35), (6, 21, 10, 5), (1, 21, 90, 45), (999, 21, 5000, 1), (1, 22, 0, 0))]
+
+    def test_lift_and_win(self):
+        found = data.matchups(self.ROWS, MatchupTest.ITEMS)
+        self.assertEqual(sorted(found), [1, 6])
+        self.assertEqual(found[6]["buys"], 40)
+        self.assertEqual(found[6]["vs"][20], (30, 1.5, 80 - 72.5 - 59 + 54.5))
+
+    def test_kept_one_day_per_hero_and_an_old_copy_survives_a_failure(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(data, "COUNTERS", Path(d) / "c"), \
+                mock.patch.object(data, "download", return_value=json.dumps(self.ROWS).encode()) as get:
+            found = data.load_matchups(ITEMS | MatchupTest.ITEMS, 14)
+            self.assertEqual(data.load_matchups(MatchupTest.ITEMS, 14), found)
             self.assertEqual(get.call_count, 1)
+            self.assertIn("&hero_ids=14", get.call_args[0][0])
+            data.load_matchups(MatchupTest.ITEMS)
+            self.assertNotIn("hero_ids", get.call_args[0][0])
+            os.utime(data.COUNTERS / "14.json", (0, 0))
+            get.side_effect = OSError()
+            self.assertEqual(data.load_matchups(MatchupTest.ITEMS, 14), found)
+            self.assertEqual(data.load_matchups(MatchupTest.ITEMS, 15), {})
 
 
 if __name__ == "__main__":

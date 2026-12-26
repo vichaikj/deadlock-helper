@@ -6,11 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
 
-from advice import COUNTER
-
 HERE = Path(__file__).resolve().parent
 CACHE = HERE / "cache.json"
-COUNTERS = HERE / "counters.json"
+COUNTERS = HERE / "counters"
 IMAGES = HERE / "images"
 API = "https://api.deadlock-api.com/v1/"
 
@@ -92,37 +90,50 @@ def load_assets():
         return tuple({int(k): v for k, v in cached[n].items()} for n in ("items", "heroes"))
 
 
-def counter_lifts(rows, items):
-    """{item: {hero: lift}}: a lift of 1.3 means "bought 30% more often against this hero".
+def matchups(rows, items):
+    """{item: {"buys": n, "vs": {enemy: (buys, lift, win)}}}.
 
-    shortcut: measures what players buy, not whether it wins games; revisit if a counter looks absurd.
+    A lift of 1.3 means "bought 30% more often against this enemy". A win of 2 means the buyer's team wins 2 points
+    more often than the item and the enemy explain on their own: a correlation, not a proof.
     """
-    rows = [r for r in rows if items.get(r["item_id"], {}).get("shop")]
-    by_hero, by_item = {}, {}
+    rows = [r for r in rows if items.get(r["item_id"], {}).get("shop") and r["matches"]]
+    by_enemy, by_item, everything = {}, {}, [0, 0]
     for r in rows:
-        by_hero[r["bucket"]] = by_hero.get(r["bucket"], 0) + r["matches"]
-        by_item[r["item_id"]] = by_item.get(r["item_id"], 0) + r["matches"]
-    total, out = sum(by_hero.values()), {}
+        for total in (by_enemy.setdefault(r["bucket"], [0, 0]), by_item.setdefault(r["item_id"], [0, 0]), everything):
+            total[0] += r["matches"]
+            total[1] += r["wins"]
+
+    def rate(total):
+        return 100 * total[1] / total[0]
+    out = {i: {"buys": total[0], "vs": {}} for i, total in by_item.items()}
     for r in rows:
-        name = items[r["item_id"]]["name"]
-        if name in COUNTER and r["matches"]:
-            lift = r["matches"] * total / (by_hero[r["bucket"]] * by_item[r["item_id"]])
-            out.setdefault(name, {})[str(r["bucket"])] = round(lift, 3)  # text, as after a JSON round trip
+        n, item, enemy = r["matches"], by_item[r["item_id"]], by_enemy[r["bucket"]]
+        out[r["item_id"]]["vs"][r["bucket"]] = (
+            n, round(n * everything[0] / (enemy[0] * item[0]), 3),
+            round(rate((n, r["wins"])) - rate(item) - rate(enemy) + rate(everything), 3))
     return out
 
 
-def load_counters(items):
-    """Counters computed over the last 30 days, reused from disk for one day (the API takes about 20 s)."""
-    saved = read_json(COUNTERS, {})
-    if saved and time.time() - COUNTERS.stat().st_mtime < 86400:
+def load_matchups(items, hero=None):
+    """Matchups of a hero's buyers, or of everyone, over the last 30 days of normal matches.
+
+    Reused from disk for one day: the API takes about 20 s, and sometimes gives up. An old copy is then better than none.
+    """
+    path = COUNTERS / f"{hero or 'all'}.json"
+    # JSON turns integer keys into text
+    saved = {int(i): {"buys": v["buys"], "vs": {int(e): tuple(x) for e, x in v["vs"].items()}}
+             for i, v in read_json(path, {}).items()}
+    if saved and time.time() - path.stat().st_mtime < 86400:
         return saved
     try:
-        lifts = counter_lifts(json.loads(download(API + "analytics/item-stats?bucket=enemy_hero", 90)), items)
+        url = API + "analytics/item-stats?bucket=enemy_hero" + (f"&hero_ids={int(hero)}" if hero else "")
+        found = matchups(json.loads(download(url, 90)), items)
     except (OSError, HTTPException, ValueError):
         return saved
-    if lifts:
-        write_json(COUNTERS, lifts)
-    return lifts or saved
+    if found:
+        COUNTERS.mkdir(exist_ok=True)
+        write_json(path, found)
+    return found or saved
 
 
 def load_images(items):
