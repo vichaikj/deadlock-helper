@@ -137,7 +137,10 @@ class LiveLog:
         self.last_seen = now
 
     def state(self, now=None, heroes=None):
-        """{"me", "enemies", "clock"} if a match is in progress and your team is identified."""
+        """{"me", "allies", "enemies", "clock"} if a match is in progress and your team is identified.
+
+        A player is {"hero", "souls", "kills", "deaths", "assists", "dead"}, None where unknown. Names are left out.
+        """
         now = time.monotonic() if now is None else now
         if self.last_seen is None or now - self.last_seen > LIVE_TIMEOUT:
             return None
@@ -151,13 +154,43 @@ class LiveLog:
 
         def hero(p):
             return p.get("hid") or ids.get((p.get("hn") or "").lower())
+
+        def player(p):
+            return {"hero": hero(p), "souls": parse_souls(p.get("s")), "kills": p.get("k"),
+                    "deaths": p.get("d"), "assists": p.get("a"), "dead": p.get("dead")}
         me = next(p for p in self.sides[mine] if p.get("me"))
-        enemies = [
-            {"hero": hero(p), "souls": parse_souls(p.get("s"))}
-            for s, ps in self.sides.items() if s != mine
-            for p in ps if hero(p)
-        ]
-        return {"me": hero(me), "enemies": enemies, "clock": self.clock}
+        return {
+            "me": player(me),
+            "allies": [player(p) for p in self.sides[mine] if p is not me and hero(p)],
+            "enemies": [player(p) for s, ps in self.sides.items() if s != mine for p in ps if hero(p)],
+            "clock": self.clock,
+        }
+
+
+class Recorder:
+    """Keeps each match as one JSON line per 30 s, to replay the advice on real matches.
+
+    shortcut: old files are never deleted (about 100 KB per match); clean up if the folder gets large.
+    """
+
+    def __init__(self, folder):
+        self.folder, self.path, self.last, self.next = Path(folder), None, None, 0
+
+    def add(self, match, now):
+        if match["clock"] is None or not match["me"]["hero"] or not match["enemies"]:
+            return  # still loading
+        if (not self.last or match["clock"] < self.last["clock"] - 30
+                or match["me"]["hero"] != self.last["me"]["hero"]):
+            self.path, self.next = self.folder / time.strftime("%Y-%m-%d_%H-%M-%S.jsonl"), 0
+        if now < self.next:
+            return
+        self.last, self.next = match, now + 30
+        try:
+            self.folder.mkdir(exist_ok=True)
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(match) + "\n")
+        except OSError:
+            pass  # a full or locked disk must not stop the overlay
 
 
 class Purchases:

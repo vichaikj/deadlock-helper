@@ -1,7 +1,7 @@
 """Deadlock Helper: follows a build and suggests defensive items in an always-on-top window.
 
 Only reads console.log and the last builds used (both written by the game), and the public deadlock-api.com API.
-Keeps item images in the images folder.
+Keeps item images in the images folder, and your matches, without player names, in the matches folder.
 Does not read game memory and sends no key presses.
 """
 import ctypes
@@ -16,9 +16,10 @@ from http.client import HTTPException
 import purchase_mod
 from advice import advise, covered, next_item, remaining_cost
 from data import HERE, IMAGES, load_assets, load_build, load_counters, load_images, read_json, write_json
-from live import LiveLog, Purchases, find_log, last_used_builds
+from live import LiveLog, Purchases, Recorder, find_log, last_used_builds
 
 SETTINGS = HERE / "settings.json"
+MATCHES = HERE / "matches"
 DEFAULT_BUILD = 658359  # Luentii Gun Holliday
 
 BG, CARD, RAISED, FG, DIM, ACCENT = "#15171c", "#20242c", "#363d4a", "#ece7dc", "#969ba6", "#e0a84f"
@@ -80,6 +81,7 @@ class App:
         self.jobs = queue.Queue()
         self.log = LiveLog(find_log())
         self.purchases, self.bag, self.mod_outdated = Purchases(), None, False
+        self.recorder = Recorder(MATCHES)
 
         self.root = root = tk.Tk()
         root.title("Deadlock Helper")
@@ -289,14 +291,15 @@ class App:
                 if self.clock is not None and live["clock"] < self.clock - 30:
                     self.new_game()
                 self.clock = live["clock"]
-            if live["me"] and live["me"] != self.last_hero:
-                self.last_hero = live["me"]
+            hero = live["me"]["hero"]
+            if hero and hero != self.last_hero:
+                self.last_hero = hero
                 build = self.builds.get(self.current)
-                if build and build["hero"] != live["me"]:
-                    match = next((i for i, b in self.builds.items() if b["hero"] == live["me"]), None)
+                if build and build["hero"] != hero:
+                    match = next((i for i, b in self.builds.items() if b["hero"] == hero), None)
                     if match:
                         self.select(match)
-            self.follow_game(live["me"], time.monotonic())
+            self.follow_game(hero, time.monotonic())
         self.bag = self.log.bag()
         if self.items:
             bought, fresh_game = self.purchases.update(self.bag, self.items, time.monotonic())
@@ -305,16 +308,23 @@ class App:
             elif bought - self.owned:
                 self.owned |= bought
                 self.save()
+        if live:
+            taken = self.log.taken()
+            self.recorder.add({**live, "build": self.current, "owned": sorted(self.owned),
+                               "purchases_read": self.bag is not None, "taken": taken if taken[1] else None}, time.monotonic())
         self.draw(live)
         self.root.after(100, self.tick)  # short enough for the key to respond quickly
 
     # -- drawing
 
     def draw(self, live):
-        enemies = live["enemies"] if live and live["enemies"] else [{"hero": h, "souls": None} for h in self.enemies]
+        # Only what is shown: a kill must not redraw the window.
+        enemies = ([{"hero": e["hero"], "souls": e["souls"]} for e in live["enemies"]] if live and live["enemies"]
+                   else [{"hero": h, "souls": None} for h in self.enemies])
+        me = live and live["me"]["hero"]
         taken = self.log.taken()
         share = f"{taken[0] / taken[1]:.0%} bullet, {1 - taken[0] / taken[1]:.0%} spirit" if taken[1] else ""
-        key = repr((live and live["me"], bool(live), enemies, self.current, sorted(self.owned), share, taken[1] // 500,
+        key = repr((me, bool(live), enemies, self.current, sorted(self.owned), share, taken[1] // 500,
                     self.show_options, self.folded, self.status, self.key, self.key_error, len(self.items),
                     self.bag is None, self.log.unread + self.purchases.unknown, self.mod_outdated,
                     self.builds.get(self.current), self.images_ready, bool(self.lifts)))
@@ -400,8 +410,8 @@ class App:
 
         hero = self.heroes.get(build["hero"], {}).get("name", "?")
         text(f, f"{hero} · {build['name']}", ACCENT, 9, True, pady=(6, 0))
-        if live and live["me"] and live["me"] != build["hero"]:
-            text(f, f"You are playing {self.heroes.get(live['me'], {}).get('name', '?')}: add a build for this hero.", DIM)
+        if me and me != build["hero"]:
+            text(f, f"You are playing {self.heroes.get(me, {}).get('name', '?')}: add a build for this hero.", DIM)
         done = covered(self.owned, self.items)
         for c in build["categories"]:
             if c["optional"] and not self.show_options:

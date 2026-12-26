@@ -53,14 +53,27 @@ class LogTest(unittest.TestCase):
         self.log.poll(0)
         self.assertIsNone(self.log.state(0))
 
+    def heroes(self, now=1, heroes=None):
+        s = self.log.state(now, heroes)
+        return s["me"]["hero"], [p["hero"] for p in s["allies"]], [p["hero"] for p in s["enemies"]]
+
     def test_local_player_in_the_enemy_slot(self):
         self.add(line("friendly", [player(10), player(None)]) + line("enemy", [player(14, me=True), player(11)]))
-        self.assertEqual(self.log.state(1), {"me": 14, "enemies": [{"hero": 10, "souls": 2000}], "clock": 385})
+        self.assertEqual(self.heroes(), (14, [11], [10]))
+        self.assertEqual(self.log.state(1)["clock"], 385)
 
     def test_hero_found_by_name_when_the_mod_gives_no_id(self):
         self.add(line("friendly", [{**player(None, me=True), "hn": "Kelvin"}])
                  + line("enemy", [{**player(None), "hn": "Haze"}, {**player(None), "hn": "#"}]))
-        self.assertEqual(self.log.state(1, HEROES), {"me": 11, "enemies": [{"hero": 10, "souls": 2000}], "clock": 385})
+        self.assertEqual(self.heroes(heroes=HEROES), (11, [], [10]))
+
+    def test_player_details_are_none_when_unknown_and_never_the_name(self):
+        full = {**player(10), "n": "Secret", "k": 2, "d": 0, "a": 11, "dead": True}
+        self.add(line("friendly", [player(14, me=True, souls=None)]) + line("enemy", [full]))
+        state = self.log.state(1)
+        self.assertEqual(state["enemies"], [{"hero": 10, "souls": 2000, "kills": 2, "deaths": 0, "assists": 11, "dead": True}])
+        self.assertEqual(state["me"], {"hero": 14, "souls": None, "kills": None, "deaths": None, "assists": None, "dead": None})
+        self.assertNotIn("Secret", repr(state))
 
     def test_goes_stale(self):
         self.add(line("friendly", [player(14, me=True)]))
@@ -72,13 +85,13 @@ class LogTest(unittest.TestCase):
         self.add(whole[:60])
         self.assertIsNone(self.log.state(0))
         self.add(whole[60:])
-        self.assertEqual(self.log.state(0)["me"], 14)
+        self.assertEqual(self.log.state(0)["me"]["hero"], 14)
 
     def test_log_recreated_by_the_game(self):
         self.path.write_text("", encoding="utf-8")
         self.log.poll(0)
         self.add(line("friendly", [player(14, me=True)]))
-        self.assertEqual(self.log.state(0)["me"], 14)
+        self.assertEqual(self.log.state(0)["me"]["hero"], 14)
 
     def test_bad_lines_are_skipped(self):
         self.add(line("friendly", [player(14, me=True)], v=1) + "x [DMM-LIVE] {oops\n" + "x [DMM-LIVE] []\n")
@@ -136,6 +149,41 @@ class LogTest(unittest.TestCase):
         self.hurt(50, 50, 400)
         self.add(line("friendly", [player(14, me=True)], "0:05"))
         self.assertEqual(self.log.taken(), (0, 0))
+
+
+class RecorderTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name) / "matches"
+        self.recorder = live.Recorder(self.folder)
+        names = iter(f"{n}.jsonl" for n in range(9))
+        patch = mock.patch.object(live.time, "strftime", side_effect=lambda _: next(names))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def add(self, clock, now, hero=14, enemies=({"hero": 10},)):
+        self.recorder.add({"me": {"hero": hero}, "enemies": list(enemies), "clock": clock}, now)
+
+    def clocks(self):
+        return [[json.loads(x)["clock"] for x in p.read_text().splitlines()] for p in sorted(self.folder.glob("*"))]
+
+    def test_one_line_per_30_s_and_one_file_per_match(self):
+        for clock, now in ((100, 0), (110, 10), (130, 30), (5, 35)):
+            self.add(clock, now)
+        self.add(6, 36, hero=10)
+        self.assertEqual(self.clocks(), [[100, 130], [5], [6]])
+
+    def test_nothing_is_kept_while_loading(self):
+        self.add(None, 0)
+        self.add(5, 0, hero=None)
+        self.add(5, 0, enemies=())
+        self.assertFalse(self.folder.exists())
+
+    def test_unwritable_folder_does_not_stop_the_overlay(self):
+        self.folder.write_text("a file in the way")
+        self.add(5, 0)
+        self.assertEqual(self.folder.read_text(), "a file in the way")
 
 
 class PurchasesTest(unittest.TestCase):
