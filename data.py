@@ -91,21 +91,22 @@ def load_assets():
 
 
 def matchups(rows, items):
-    """{item: {"buys": n, "vs": {enemy: (buys, lift, win)}}}.
+    """{item: {"buys": n, "minute": usual purchase time, "vs": {enemy: (buys, lift, win)}}}.
 
     A lift of 1.3 means "bought 30% more often against this enemy". A win of 2 means the buyer's team wins 2 points
     more often than the item and the enemy explain on their own: a correlation, not a proof.
     """
     rows = [r for r in rows if items.get(r["item_id"], {}).get("shop") and r["matches"]]
-    by_enemy, by_item, everything = {}, {}, [0, 0]
+    by_enemy, by_item, everything, seconds = {}, {}, [0, 0], {}
     for r in rows:
         for total in (by_enemy.setdefault(r["bucket"], [0, 0]), by_item.setdefault(r["item_id"], [0, 0]), everything):
             total[0] += r["matches"]
             total[1] += r["wins"]
+        seconds[r["item_id"]] = seconds.get(r["item_id"], 0) + r["matches"] * r["avg_buy_time_s"]
 
     def rate(total):
         return 100 * total[1] / total[0]
-    out = {i: {"buys": total[0], "vs": {}} for i, total in by_item.items()}
+    out = {i: {"buys": total[0], "minute": round(seconds[i] / total[0] / 60, 1), "vs": {}} for i, total in by_item.items()}
     for r in rows:
         n, item, enemy = r["matches"], by_item[r["item_id"]], by_enemy[r["bucket"]]
         out[r["item_id"]]["vs"][r["bucket"]] = (
@@ -121,7 +122,7 @@ def load_matchups(items, hero=None):
     """
     path = COUNTERS / f"{hero or 'all'}.json"
     # JSON turns integer keys into text
-    saved = {int(i): {"buys": v["buys"], "vs": {int(e): tuple(x) for e, x in v["vs"].items()}}
+    saved = {int(i): {**v, "vs": {int(e): tuple(x) for e, x in v["vs"].items()}}
              for i, v in read_json(path, {}).items()}
     if saved and time.time() - path.stat().st_mtime < 86400:
         return saved

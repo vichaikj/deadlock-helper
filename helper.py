@@ -14,7 +14,7 @@ from ctypes import wintypes
 from http.client import HTTPException
 
 import purchase_mod
-from advice import advise, covered, next_item, remaining_cost
+from advice import advise, covered, main_items, remaining_cost, stage
 from data import HERE, IMAGES, load_assets, load_build, load_images, load_matchups, read_json, write_json
 from live import LiveLog, Purchases, Recorder, find_log, last_used_builds
 
@@ -77,7 +77,7 @@ class App:
         self.icons, self.images_ready = {}, False
         self.show_options = self.folded = False
         self.status, self.drawn, self.dialog = "Loading…", None, None
-        self.last_hero = None
+        self.last_hero = self.shown = None  # shown: the item suggested first
         self.game_build, self.next_check = None, 0  # (hero, ID) last seen in the game's file
         self.jobs = queue.Queue()
         self.log = LiveLog(find_log())
@@ -326,9 +326,10 @@ class App:
         enemies = ([{"hero": e["hero"], "souls": e["souls"]} for e in live["enemies"]] if live and live["enemies"]
                    else [{"hero": h, "souls": None} for h in self.enemies])
         me = live and live["me"]["hero"]
+        now = stage(live)
         taken = self.log.taken()
         share = f"{taken[0] / taken[1]:.0%} bullet, {1 - taken[0] / taken[1]:.0%} spirit" if taken[1] else ""
-        key = repr((me, bool(live), enemies, self.current, sorted(self.owned), share, taken[1] // 500,
+        key = repr((me, bool(live), enemies, now and int(now), self.current, sorted(self.owned), share, taken[1] // 500,
                     self.show_options, self.folded, self.status, self.key, self.key_error, len(self.items),
                     self.bag is None, self.log.unread + self.purchases.unknown, self.mod_outdated,
                     self.builds.get(self.current), self.images_ready,
@@ -373,29 +374,31 @@ class App:
         if not build or not self.items:
             return
 
-        found = next_item(build, self.owned, self.items)
+        gun, tips = advise(build, enemies, self.owned, self.items, self.heroes, taken,
+                           self.matchups.get(build["hero"]), self.matchups.get(None), now, self.shown)
+        self.shown = tips[0][0] if tips else None
         card = tk.Frame(f, bg=CARD, padx=8, pady=6)
         card.pack(fill="x", pady=(6, 0))
-        if found:
-            mod, phase = found
-            item = self.items[mod["id"]]
-            text(card, f"NEXT ITEM · {phase}", DIM, 8)
-            text(card, f" {item['name']}", SLOT.get(item["slot"], FG), 13, True).configure(
-                image=self.icon(mod["id"], 48), compound="left")
-            text(card, f"{remaining_cost(mod['id'], self.owned, self.items)} souls left to pay")
-            if mod["note"]:
-                text(card, mod["note"][:180], DIM)
-            button(card, "Bought", lambda: self.toggle(mod["id"]), side="left")
-        else:
+        if not main_items(build, self.owned, self.items):
             text(card, "Main build complete", ACCENT, 11, True)
+        if tips:
+            best, why = tips[0]
+            item = self.items[best]
+            text(card, "BUY NEXT", DIM, 8)
+            text(card, f" {item['name']}", SLOT.get(item["slot"], FG), 13, True).configure(
+                image=self.icon(best, 48), compound="left")
+            text(card, f"{remaining_cost(best, self.owned, self.items)} souls left to pay")
+            text(card, why, DIM, 8)
+            note = next((m["note"] for c in build["categories"] for m in c["mods"] if m["id"] == best), "")
+            if note:
+                text(card, note[:180], DIM)
+            button(card, "Bought", lambda: self.toggle(best), side="left")
         if self.folded:
             return
 
-        gun, tips = advise(build, enemies, self.owned, self.items, self.heroes, taken,
-                           self.matchups.get(build["hero"]), self.matchups.get(None))
         card = tk.Frame(f, bg=CARD, padx=8, pady=6)
         card.pack(fill="x", pady=(6, 0))
-        text(card, "SUGGESTED FOR THIS MATCH", DIM, 8)
+        text(card, "THEN", DIM, 8)
         if gun is None:
             text(card, "Choose the enemies in Settings, or start a match with the Live mod.")
         else:
@@ -406,7 +409,7 @@ class App:
             text(card, f"Enemy team: about {gun:.0%} bullet, {1 - gun:.0%} spirit (estimate)", DIM)
             if not (self.matchups.get(build["hero"]) and self.matchups.get(None)):
                 text(card, "Match statistics incomplete (loading or offline): partial advice.", DIM)
-            for item_id, why in tips:
+            for item_id, why in tips[1:]:
                 row = tk.Frame(card, bg=CARD)
                 row.pack(fill="x", pady=(3, 0))
                 button(row, "Bought", lambda i=item_id: self.toggle(i))
@@ -414,8 +417,8 @@ class App:
                      SLOT.get(self.items[item_id]["slot"], FG), 10, True
                      ).configure(image=self.icon(item_id, 28), compound="left")
                 text(card, why, DIM, 8)
-            if not tips:
-                text(card, "Nothing stands out: follow your build.")
+            if not tips[1:]:
+                text(card, "Nothing else stands out: follow your build.")
 
         hero = self.heroes.get(build["hero"], {}).get("name", "?")
         text(f, f"{hero} · {build['name']}", ACCENT, 9, True, pady=(6, 0))

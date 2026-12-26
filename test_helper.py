@@ -344,16 +344,17 @@ class ImagesTest(unittest.TestCase):
 
 class AdviceTest(unittest.TestCase):
     def test_upgrade_completes_its_component(self):
-        self.assertEqual(advice.next_item(BUILD, set(), ITEMS)[0]["id"], 1)
-        self.assertEqual(advice.next_item(BUILD, {1}, ITEMS)[0]["id"], 2)
-        self.assertIsNone(advice.next_item(BUILD, {2}, ITEMS))
+        self.assertEqual(advice.main_items(BUILD, set(), ITEMS), [1, 2])
+        self.assertEqual(advice.main_items(BUILD, {1}, ITEMS), [2])
+        self.assertEqual(advice.main_items(BUILD, {2}, ITEMS), [])
 
     def test_component_is_deducted_from_price(self):
         self.assertEqual(advice.remaining_cost(2, set(), ITEMS), 3200)
         self.assertEqual(advice.remaining_cost(2, {1}, ITEMS), 2400)
 
     def tips(self, enemies, owned=(), **more):
-        return [i for i, _ in advice.advise(BUILD, enemies, set(owned), ITEMS, HEROES, **more)[1]]
+        """Suggestions once the main build is bought."""
+        return [i for i, _ in advice.advise(BUILD, enemies, {2, *owned}, ITEMS, HEROES, **more)[1]]
 
     def test_richest_enemy_decides_even_without_statistics(self):
         gun, spirit = {"hero": 10, "souls": 20000}, {"hero": 11, "souls": 20000}
@@ -367,8 +368,8 @@ class AdviceTest(unittest.TestCase):
         self.assertEqual(self.tips(enemies, taken=(20000, 20000), owned={3}), [5])
         self.assertEqual(self.tips(enemies, taken=(10000, 20000)), [])
 
-    def test_no_known_enemy(self):
-        self.assertEqual(advice.advise(BUILD, [{"hero": 777, "souls": 1}], set(), ITEMS, HEROES), (None, []))
+    def test_without_a_known_enemy_the_build_is_followed(self):
+        self.assertEqual(advice.advise(BUILD, [{"hero": 777, "souls": 1}], set(), ITEMS, HEROES), (None, [(1, "next in your build")]))
 
     def test_one_unknown_soul_count_keeps_the_others(self):
         self.assertEqual(advice.weigh([{"souls": 30000}, {"souls": 10000}, {"souls": None}]), [1.5, 0.5, 1])
@@ -389,7 +390,7 @@ class MatchupTest(unittest.TestCase):
 
     def advise(self, mine, *heroes, owned=(), souls=None, everyone=None):
         enemies = [{"hero": n, "souls": souls[k] if souls else None} for k, n in enumerate(heroes)]
-        return advice.advise(BUILD, enemies, set(owned), self.ITEMS, self.HEROES, mine=mine, everyone=everyone)[1]
+        return advice.advise(BUILD, enemies, {2, *owned}, self.ITEMS, self.HEROES, mine=mine, everyone=everyone)[1]
 
     def ids(self, *args, **more):
         return [i for i, _ in self.advise(*args, **more)]
@@ -422,14 +423,55 @@ class MatchupTest(unittest.TestCase):
         self.assertEqual(self.ids(mine, 20, everyone=self.stats(i6=(10 ** 6, {20: (1, 3)}))), [6])
 
 
+class OrderTest(unittest.TestCase):
+    """Build items against match items, on one scale."""
+    ITEMS, HEROES = MatchupTest.ITEMS, MatchupTest.HEROES
+
+    def first(self, win, owned=(), minute=20, build=BUILD, **more):
+        mine = {6: {"buys": 10 ** 6, "minute": minute, "vs": {20: (10 ** 9, 1, win)}}, 1: {"buys": 10 ** 6, "minute": 3, "vs": {}}}
+        return [i for i, _ in advice.advise(build, [{"hero": 20, "souls": None}], set(owned), self.ITEMS, self.HEROES,
+                                            mine=mine, **more)[1]]
+
+    def test_only_a_clear_reason_goes_before_the_build(self):
+        self.assertEqual(self.first(2, now=20), [1, 6])
+        self.assertEqual(self.first(3, now=20), [6, 1])
+        self.assertEqual(self.first(1, now=20), [1])
+
+    def test_too_early_or_too_late_waits(self):
+        self.assertEqual(self.first(3, now=14), [6, 1])
+        self.assertEqual(self.first(3, now=5), [1])
+        self.assertEqual(self.first(3, now=60), [1])
+
+    def test_without_a_clock_the_build_tells_how_far_you_are(self):
+        self.assertEqual(self.first(3), [1])
+
+    def test_first_item_does_not_flicker(self):
+        self.assertEqual(self.first(2.4, now=20, shown=6), [6, 1])
+        self.assertEqual(self.first(2.6, now=20, shown=1), [1, 6])
+
+    def test_upgrade_waits_for_the_component_the_build_buys_first(self):
+        mine = {2: {"buys": 10 ** 6, "vs": {20: (10 ** 9, 1, 9)}}}
+        tips = advice.advise(BUILD, [{"hero": 20, "souls": None}], set(), self.ITEMS, self.HEROES, mine=mine)[1]
+        self.assertEqual([i for i, _ in tips], [1])
+
+    def test_stage_follows_clock_and_souls(self):
+        rich, poor = {"souls": 12000}, {"souls": 8000}
+        match = {"me": rich, "allies": [], "enemies": [poor], "clock": 600}
+        self.assertEqual(advice.stage(match), 12)
+        self.assertEqual(advice.stage({**match, "me": {"souls": None}}), 10)
+        self.assertEqual(advice.stage({**match, "me": {"souls": 90000}}), 14)
+        self.assertIsNone(advice.stage(None))
+        self.assertIsNone(advice.stage({**match, "clock": None}))
+
+
 class MatchupDataTest(unittest.TestCase):
-    ROWS = [{"item_id": i, "bucket": b, "matches": n, "wins": w} for i, b, n, w in
+    ROWS = [{"item_id": i, "bucket": b, "matches": n, "wins": w, "avg_buy_time_s": 60 * b} for i, b, n, w in
             ((6, 20, 30, 24), (1, 20, 70, 35), (6, 21, 10, 5), (1, 21, 90, 45), (999, 21, 5000, 1), (1, 22, 0, 0))]
 
     def test_lift_and_win(self):
         found = data.matchups(self.ROWS, MatchupTest.ITEMS)
         self.assertEqual(sorted(found), [1, 6])
-        self.assertEqual(found[6]["buys"], 40)
+        self.assertEqual((found[6]["buys"], found[6]["minute"]), (40, 20.2))
         self.assertEqual(found[6]["vs"][20], (30, 1.5, 80 - 72.5 - 59 + 54.5))
 
     def test_kept_one_day_per_hero_and_an_old_copy_survives_a_failure(self):
