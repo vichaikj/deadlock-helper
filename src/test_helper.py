@@ -1,6 +1,8 @@
 """Tests without network or window: python src/test_helper.py"""
+import hashlib
 import json
 import os
+import ssl
 import struct
 import subprocess
 import sys
@@ -592,6 +594,13 @@ class LoadingTest(unittest.TestCase):
                 self.assertEqual(data.load_assets(), (ITEMS, HEROES))
                 self.assertRaises(OSError, data.load_build, 1)
 
+    def test_downloads_still_check_certificates(self):
+        with mock.patch.object(data.urllib.request, "urlopen") as get:
+            data.download("https://x")
+        context = get.call_args.kwargs["context"]
+        self.assertTrue(context.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
+        self.assertEqual((context.verify_mode, context.check_hostname), (ssl.CERT_REQUIRED, True))
+
     def test_failed_build_keeps_its_copy_and_the_rest(self):
         self.load()
         self.assertEqual((self.app.items, self.app.builds), (ITEMS, {1: {"id": 1}}))
@@ -772,22 +781,21 @@ class UpdateTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.dir = Path(folder.name)
-        self.source, self.exe = self.dir / "new", self.dir / "app" / "Renamed.exe"
-        for folder, exe, content in (self.source, update.EXE, "new"), (self.exe.parent, self.exe.name, "old"):
-            (folder / "_internal").mkdir(parents=True)
-            (folder / "_internal" / content).write_text(content)
-            (folder / exe).write_text(content)
+        self.source, self.exe = self.dir / "new.exe", self.dir / "app" / "Renamed.exe"
+        self.exe.parent.mkdir()
+        self.source.write_text("new")
+        self.exe.write_text("old")
         (self.exe.parent / "mine.txt").write_text("kept")
 
     def app(self):
-        return self.exe.read_text(), sorted(str(p.relative_to(self.exe.parent)) for p in self.exe.parent.rglob("*"))
+        return self.exe.read_text(), sorted(p.name for p in self.exe.parent.iterdir())
 
     def test_only_a_newer_release_is_offered(self):
-        def answer(tag, name=update.ZIP):
+        def answer(tag, name=update.EXE):
             return json.dumps({"tag_name": tag, "assets": [{"name": name, "digest": "d"}]}).encode()
         with mock.patch.object(update, "VERSION", "1.9"):
             for content, want in ((answer("v1.10"), ("1.10", "d")), (answer("v1.9"), None), (answer("v1.8"), None), (answer("beta"), None),
-                                  (answer("v2.0", "other.zip"), None), (b"{}", None), (b"[]", None), (b"<html>", None), (OSError(), None)):
+                                  (answer("v2.0", "DeadlockHelper.zip"), None), (b"{}", None), (b"[]", None), (b"<html>", None), (OSError(), None)):
                 with mock.patch.object(update, "download", side_effect=[content]):
                     self.assertEqual(update.find(), want, content)
 
@@ -796,14 +804,15 @@ class UpdateTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 update.prepare("2.0", "sha256:0")
             self.assertFalse(update.STAGING.exists())
+            self.assertEqual(update.prepare("2.0", "sha256:" + hashlib.sha256(b"cut").hexdigest()).read_bytes(), b"cut")
 
     def test_program_is_replaced_and_other_files_stay(self):
         update.swap(self.source, self.exe)
-        self.assertEqual(self.app(), ("new", ["Renamed.exe", "_internal", os.path.join("_internal", "new"), "mine.txt"]))
+        self.assertEqual(self.app(), ("new", ["Renamed.exe", "mine.txt"]))
 
     def test_old_version_comes_back_at_any_failure(self):
         before, real = self.app(), update.move
-        for fails_at in 1, 2, 3, 4:
+        for fails_at in 1, 2:
             calls = []
 
             def move(path, to):

@@ -1,6 +1,7 @@
 """Items, heroes, builds and purchase statistics: the public deadlock-api.com API and its copies on disk."""
 import json
 import os
+import ssl
 import sys
 import time
 import urllib.request
@@ -18,12 +19,15 @@ COUNTERS = LOCAL / "counters"
 IMAGES = LOCAL / "images"
 API = "https://api.deadlock-api.com/v1/"
 LANE_MINUTES = 10  # how long the lane decides what to buy
+# Windows may hold a certificate twice, once without its issuer: Python before 3.13 then refuses GitHub at random.
+TLS = ssl.create_default_context()
+TLS.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
 
 
 def download(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=TLS) as r:
             return r.read()
     except HTTPException as e:  # answer cut short: a network failure like any other
         raise OSError(f"Incomplete answer ({type(e).__name__}).") from e

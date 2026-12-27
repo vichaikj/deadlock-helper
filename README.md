@@ -8,16 +8,17 @@ game memory and sends no key presses. The mod it installs only writes what the i
 
 ## Install
 
-1. Extract all of `DeadlockHelper.zip`, then start `DeadlockHelper.exe` in the extracted folder. It is not signed, so Windows may
-   warn you: click "More info", then "Run anyway" if you trust whoever sent it to you.
+1. Start `DeadlockHelper.exe`: it needs no other file. It is not signed, so Windows may warn you: click "More info",
+   then "Run anyway" if you trust whoever sent it to you.
 2. In Steam, open Deadlock's properties and add `-condebug` to the launch options: the game then writes `console.log`.
 3. With Deadlock closed, open the overlay's Settings and click "Install the mod".
 
 The overlay reminds you of steps 2 and 3 until they are done. When a new version is out, it shows an "Update to..." button, which
-downloads it, restarts the overlay and keeps your settings. Version 1.0 has no such button: replace its folder by hand once.
+downloads it, restarts the overlay and keeps your settings. Versions 1.0 and 1.1 cannot update to this single exe: download it by
+hand once and delete their folder.
 
 To run it from the code instead of step 1, install [Python 3.12](https://www.python.org/downloads/) or later, with "Add python.exe
-to PATH" ticked, and start `Start Deadlock Helper.bat`. `Build Zip.bat` creates the zip in `dist/`.
+to PATH" ticked, and start `Start Deadlock Helper.bat`. `Build Exe.bat` creates the exe in `dist/`.
 
 Without the mod, you choose the enemies and tick your purchases by hand.
 
@@ -87,7 +88,7 @@ The code is in `src/`:
 | `test_helper.py` | Tests: `python src/test_helper.py` |
 
 To publish a version, change `VERSION` in `update.py`, then push a tag with the same number, such as `v1.2`: GitHub tests the code,
-builds the zip and creates the release.
+builds the exe and creates the release.
 
 Kept on this PC in `local/`, ignored by Git, or in `%LOCALAPPDATA%\DeadlockHelper` with the exe: `settings.json`, `cache.json`, `counters/`, `images/`, `matches/` (your matches, without
 player names) and `errors.log` (unexpected errors).

@@ -1,27 +1,25 @@
 """Updates the packaged app to the latest GitHub release, when asked to.
 
-A running program cannot replace its own files, so the new version is unpacked in STAGING and started from there:
+A running program cannot replace its own file, so the new version is saved in STAGING and started from there:
 it waits for the old one to end, takes its place and starts again from the usual folder.
 """
 import ctypes
 import hashlib
-import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import time
-import zipfile
 from ctypes import wintypes
 from pathlib import Path
 
 from data import LOCAL, download
 
-VERSION = "1.1"  # the release's tag is the same with a "v" in front: release.yml checks it
+VERSION = "1.2.1"  # the release's tag is the same with a "v" in front: release.yml checks it
 LATEST = "https://api.github.com/repos/vichaikj/deadlock-helper/releases/latest"
 FILES = "https://github.com/vichaikj/deadlock-helper/releases/download/"
-ZIP, EXE = "DeadlockHelper.zip", "DeadlockHelper.exe"
+EXE = "DeadlockHelper.exe"
 STAGING = LOCAL / "update"
 
 
@@ -30,12 +28,12 @@ def number(version):
 
 
 def find():
-    """(version, checksum of its zip) of the latest release, or None if it is not newer or cannot be read."""
+    """(version, checksum of its exe) of the latest release, or None if it is not newer or cannot be read."""
     try:
         release = json.loads(download(LATEST))
         version = release["tag_name"].removeprefix("v")
         if number(version) > number(VERSION):
-            return version, next(a["digest"] for a in release["assets"] if a["name"] == ZIP)
+            return version, next(a["digest"] for a in release["assets"] if a["name"] == EXE)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
         pass
     return None
@@ -46,24 +44,27 @@ def clean():
 
 
 def prepare(version, digest):
-    """Downloads and unpacks a version. Returns its program."""
-    content = download(f"{FILES}v{version}/{ZIP}", 120)
+    """Downloads a version. Returns its program."""
+    content = download(f"{FILES}v{version}/{EXE}", 120)
     if digest != "sha256:" + hashlib.sha256(content).hexdigest():
         raise ValueError("The download is damaged.")
     clean()
-    with zipfile.ZipFile(io.BytesIO(content)) as z:
-        z.extractall(STAGING)
-    return STAGING / "DeadlockHelper" / EXE
+    STAGING.mkdir(parents=True, exist_ok=True)
+    exe = STAGING / EXE
+    exe.write_bytes(content)
+    return exe
 
 
 def launch(*command):
+    ctypes.windll.kernel32.SetDllDirectoryW(None)  # else the new program inherits, and may lock, this one's temporary folder
     # Without the variable, PyInstaller could take the new program for a part of this one.
     subprocess.Popen([str(c) for c in command], cwd=LOCAL, env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
 
 
 def start(exe):
     """Starts the new version, which waits for this one to end: see take_over()."""
-    launch(exe, "--replace", sys.executable, os.getpid())
+    # The parent is the exe's own process: it ends last, once it has deleted its temporary files.
+    launch(exe, "--replace", sys.executable, os.getppid())
 
 
 def wait_for_end(pid):
@@ -80,13 +81,10 @@ def beside(path, suffix):
 
 
 def delete(path):
-    if path.is_dir():
-        shutil.rmtree(path, ignore_errors=True)
-    else:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass  # still scanned by an antivirus: removed by the next update
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass  # still scanned by an antivirus: removed by the next update
 
 
 def move(path, to, tries=20):
@@ -101,35 +99,28 @@ def move(path, to, tries=20):
 
 
 def swap(source, exe):
-    """Replaces the program exe and its _internal folder with those in source. Puts everything back if it fails."""
-    pairs = (source / "_internal", exe.parent / "_internal"), (source / EXE, exe)
-    changed = []
-    for _, old in pairs:
-        delete(beside(old, ".new"))
-        delete(beside(old, ".old"))
+    """Replaces the program exe with source. Puts it back if it fails."""
+    new, old = beside(exe, ".new"), beside(exe, ".old")
+    delete(old)
     try:
-        for new, old in pairs:  # the slow part, while nothing has changed yet
-            (shutil.copytree if new.is_dir() else shutil.copy2)(new, beside(old, ".new"))
-        for _, old in pairs:
-            move(old, beside(old, ".old"))
-            changed.append(old)
-            move(beside(old, ".new"), old)
+        shutil.copy2(source, new)  # the slow part, while nothing has changed yet
+        move(exe, old)
+        try:
+            move(new, exe)
+        except OSError:
+            move(old, exe)
+            raise
     except OSError:
-        for old in changed:
-            delete(old)
-            move(beside(old, ".old"), old)
-        for _, old in pairs:
-            delete(beside(old, ".new"))
+        delete(new)
         raise
-    for _, old in pairs:
-        delete(beside(old, ".old"))
+    delete(old)
 
 
 def take_over(exe, pid):
     """Run by the new version, from STAGING."""
     try:
         wait_for_end(int(pid))
-        swap(Path(sys.executable).parent, Path(exe))
+        swap(Path(sys.executable), Path(exe))
     except OSError as e:
         ctypes.windll.user32.MessageBoxW(None, f"The update could not be installed, so your version was kept: {e.strerror or e}.",
                                          "Deadlock Helper", 0x40030)  # MB_ICONWARNING | MB_TOPMOST
