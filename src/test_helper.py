@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import ssl
 import struct
 import subprocess
 import sys
@@ -592,6 +593,13 @@ class LoadingTest(unittest.TestCase):
                 read.configure_mock(**answer)
                 self.assertEqual(data.load_assets(), (ITEMS, HEROES))
                 self.assertRaises(OSError, data.load_build, 1)
+
+    def test_downloads_still_check_certificates(self):
+        with mock.patch.object(data.urllib.request, "urlopen") as get:
+            data.download("https://x")
+        context = get.call_args.kwargs["context"]
+        self.assertTrue(context.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
+        self.assertEqual((context.verify_mode, context.check_hostname), (ssl.CERT_REQUIRED, True))
 
     def test_failed_build_keeps_its_copy_and_the_rest(self):
         self.load()

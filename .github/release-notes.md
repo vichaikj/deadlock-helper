@@ -1,4 +1,4 @@
-**Tu as déjà la version 1.2 ou plus récente ?** Clique sur le bouton « Update to… » de l'overlay, rien à télécharger ici.
+**Tu as déjà la version 1.2 ou plus récente ?** Clique sur le bouton « Update to… » de l'overlay, rien à télécharger ici. Si le téléchargement échoue depuis la 1.2, relance l'application et réessaie : la 1.2.1 corrige ce problème.
 
 **Première installation, ou version 1.0 ou 1.1** (Windows, pas besoin de Python) :
 
