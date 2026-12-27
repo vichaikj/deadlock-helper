@@ -7,7 +7,9 @@ Does not read game memory and sends no key presses.
 import ctypes
 import logging
 import queue
+import os
 import re
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +17,7 @@ from ctypes import wintypes
 from logging.handlers import RotatingFileHandler
 
 import purchase_mod
+import update
 from advice import (advise, answered, covered, is_late, lane_tips, main_items, next_move, rank_draft, remaining_cost, stage, survive,
                     to_sell)
 from data import (HERE, IMAGES, LANE_MINUTES, LOCAL, load_assets, load_build, load_images, load_lane, load_matchups, read_json,
@@ -192,6 +195,7 @@ class App:
         self.status, self.drawn, self.dialog = "Loading…", None, None
         self.last_hero = self.shown = None  # shown: the item suggested first
         self.game_build, self.next_check = None, 0  # (hero, ID) last seen in the game's file
+        self.new_version = None  # update.find()
         self.jobs = queue.Queue()
         self.log = LiveLog(find_log())
         self.purchases, self.bag = Purchases(), None
@@ -232,6 +236,8 @@ class App:
         self.tray = Tray(lambda: self.jobs.put(self.flip_visible),
                          lambda: self.jobs.put(lambda: self.root.after(0, self.quit)))
         self.run(self.load_all)
+        if getattr(sys, "frozen", False):  # from the code, Git does it
+            self.run(self.find_update)
         self.check_mod()
         self.tick()
 
@@ -311,6 +317,36 @@ class App:
             self.run(self.load_icons, items)
             self.run(self.load_builds)
         return apply
+
+    def find_update(self):
+        update.clean()
+        found = update.find()
+
+        def apply():
+            self.new_version = found
+        return apply
+
+    def start_update(self):
+        found, self.new_version = self.new_version, None
+        self.set_status("Downloading the update: the overlay will restart by itself.")
+
+        def work():
+            try:
+                update.start(update.prepare(*found))
+            except (OSError, ValueError):
+                logging.exception("Update failed")
+
+                def failed():
+                    self.new_version = found
+                    self.set_status("The update could not be downloaded: try again later.")
+                return failed
+            return lambda: self.root.after(0, self.leave)  # deferred like Quit
+        self.run(work)
+
+    def leave(self):
+        """Quits at once: a statistics download could otherwise keep the program, and so the update, waiting."""
+        self.quit()
+        os._exit(0)
 
     def later(self, message, work):
         self.set_status(f"{message}: trying again in a minute.")
@@ -613,7 +649,7 @@ class App:
         share = f"{taken[0] / taken[1]:.0%} bullet, {1 - taken[0] / taken[1]:.0%} spirit" if taken[1] else ""
         key = repr((me, draft, bool(live), enemies, now and int(now), minute, rivals, sorted(held), self.current, sorted(self.owned), share, taken[1] // 500,
                     self.show_options, self.folded, self.status, self.key, self.key_error, len(self.items),
-                    self.bag is None, self.log.unread + self.purchases.unknown, self.mod_status.get(), setup,
+                    self.bag is None, self.log.unread + self.purchases.unknown, self.mod_status.get(), setup, self.new_version,
                     self.builds.get(self.current), self.images_ready,
                     [hero for hero, found in (*self.matchups.items(), *self.lanes.items()) if found]))
         if key == self.drawn:
@@ -650,8 +686,15 @@ class App:
             text(f, "Deadlock changed its interface: click \"Remove the mod\" in Settings.", ACCENT)
         elif self.mod_status.get() == purchase_mod.TURNED_OFF:
             text(f, "The mod was turned off (by a game update or a mod manager): click \"Install the mod\" in Settings.", ACCENT)
+        elif self.mod_status.get() == purchase_mod.OLD:
+            text(f, "The mod is older than the overlay: close Deadlock and click \"Install the mod\" in Settings.", ACCENT)
         for step in setup:
             text(f, step, ACCENT)
+        if self.new_version:
+            row = tk.Frame(f, bg=BG)
+            row.pack(fill="x", pady=(4, 0))
+            button(row, f"Update to {self.new_version[0]}", self.start_update)
+            text(row, "New version available", ACCENT)
         if self.status:
             text(f, self.status, DIM)
         if draft is not None and self.items:
@@ -822,7 +865,7 @@ class App:
         if self.dialog and self.dialog.winfo_exists():
             return self.dialog.lift()
         self.dialog = self.tk.Toplevel(self.root, padx=14, pady=12)
-        self.dialog.title("Deadlock Helper: settings")
+        self.dialog.title(f"Deadlock Helper {update.VERSION}: settings")
         self.dialog.attributes("-topmost", True)
         self.dialog.resizable(False, False)
         self.fill_dialog()
@@ -899,6 +942,8 @@ def first_instance(name="DeadlockHelper"):
 
 
 def main():
+    if sys.argv[1:2] == ["--replace"]:
+        return update.take_over(*sys.argv[2:4])
     if not first_instance():  # two overlays would fight over the key and settings.json
         ctypes.windll.user32.MessageBoxW(None, "Deadlock Helper is already running: click its icon next to the clock to show it.",
                                          "Deadlock Helper", 0x40040)  # MB_ICONINFORMATION | MB_TOPMOST

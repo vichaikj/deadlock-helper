@@ -1,0 +1,27 @@
+# Pushing a tag such as v1.2 tests the code, builds the zip and publishes it: the overlay then offers it as an update.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The tag is the version of src/update.py
+        shell: bash
+        run: test "$(cd src && python -c 'import update; print(update.VERSION)')" = "${GITHUB_REF_NAME#v}"
+      - run: python -m pip install pyinstaller==6.11.1
+      - name: Test and build
+        shell: cmd
+        run: call "Build Zip.bat" < nul
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/DeadlockHelper.zip --verify-tag --title "Deadlock Helper ${GITHUB_REF_NAME#v}" --notes-file .github/release-notes.md
