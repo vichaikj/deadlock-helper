@@ -1,7 +1,7 @@
 """Deadlock Helper: follows a build and suggests defensive items in an always-on-top window.
 
 Only reads console.log and the last builds used (both written by the game), and the public deadlock-api.com API.
-Keeps item images in the images folder, and your matches, without player names, in the matches folder.
+Keeps item images in local/images, and your matches, without player names, in local/matches.
 Does not read game memory and sends no key presses.
 """
 import ctypes
@@ -17,11 +17,11 @@ from logging.handlers import RotatingFileHandler
 
 import purchase_mod
 from advice import advise, covered, is_late, main_items, rank_draft, remaining_cost, stage, survive
-from data import HERE, IMAGES, load_assets, load_build, load_images, load_matchups, read_json, write_json
+from data import HERE, IMAGES, LOCAL, load_assets, load_build, load_images, load_matchups, read_json, write_json
 from live import LiveLog, Purchases, Recorder, find_log, last_used_builds
 
-SETTINGS = HERE / "settings.json"
-MATCHES = HERE / "matches"
+SETTINGS = LOCAL / "settings.json"
+MATCHES = LOCAL / "matches"
 DEFAULT_BUILD = 658359  # Luentii Gun Holliday
 
 BG, CARD, RAISED, FG, DIM, ACCENT = "#15171c", "#20242c", "#363d4a", "#ece7dc", "#969ba6", "#e0a84f"
@@ -42,6 +42,19 @@ def game_active():
     kernel32.QueryFullProcessImageNameW(process, 0, name, ctypes.byref(size))
     kernel32.CloseHandle(process)
     return name.value.lower().endswith("\\deadlock.exe")
+
+
+class CursorInfo(ctypes.Structure):
+    """CURSORINFO"""
+    _fields_ = [("size", wintypes.DWORD), ("flags", wintypes.DWORD), ("cursor", wintypes.HANDLE), ("pos", wintypes.POINT)]
+
+
+def cursor_shown():
+    """Whether the mouse pointer is visible: the game hides it while you aim and shows it in the shop and menus."""
+    info = CursorInfo(size=ctypes.sizeof(CursorInfo))
+    found = ctypes.windll.user32.GetCursorInfo(ctypes.byref(info))
+    # A game can also hide the pointer by setting no cursor, which leaves the flag on.
+    return bool(found and info.flags & 1 and info.cursor)  # CURSOR_SHOWING
 
 
 class Hotkey:
@@ -215,7 +228,7 @@ class App:
         user32.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x00000080)  # NOACTIVATE | TOOLWINDOW
 
     def let_clicks_through(self, on):
-        """During the game the mouse goes through the overlay: a click on it would interrupt your aim."""
+        """While you aim, the mouse goes through the overlay: a click on it would interrupt your aim."""
         user32 = ctypes.windll.user32
         style = user32.GetWindowLongW(self.hwnd, -20)
         wanted = style | 0x20 if on else style & ~0x20  # TRANSPARENT; needs LAYERED, which -alpha sets
@@ -461,7 +474,7 @@ class App:
         self.root.after(100, self.tick)
         while not self.jobs.empty():
             self.jobs.get()()
-        self.let_clicks_through(game_active())
+        self.let_clicks_through(game_active() and not cursor_shown())
         self.log.poll()
         live = self.log.state(heroes=self.heroes)
         if live:
@@ -643,7 +656,8 @@ class App:
         text(f, "● Match detected" if live else "○ No match detected: manual mode",
              SLOT["vitality"] if live else DIM, 8, pady=(4, 0))
         if self.bag is None:
-            text(f, "○ Purchases not detected: tick them by hand", DIM, 8)
+            text(f, f"● Purchase mod active, but {self.log.unread} unreadable: open the shop" if self.log.unread
+                 else "○ Purchases not detected: tick them by hand", DIM, 8)
         elif missed := self.log.unread + self.purchases.unknown:
             text(f, f"● Purchases detected, but {missed} uncertain: check the ticks", ACCENT, 8)
         else:
@@ -778,7 +792,7 @@ def main():
         pass
     # Without a console, errors would otherwise leave no trace.
     logging.basicConfig(level=logging.ERROR, format="%(asctime)s %(message)s", handlers=[
-        RotatingFileHandler(HERE / "errors.log", maxBytes=500_000, backupCount=1, encoding="utf-8", delay=True)])
+        RotatingFileHandler(LOCAL / "errors.log", maxBytes=500_000, backupCount=1, encoding="utf-8", delay=True)])
     try:
         App(tk, ttk).root.mainloop()
     except Exception:

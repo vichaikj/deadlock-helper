@@ -3,12 +3,14 @@ and your Street Brawl choices to console.log.
 
 It is built from your Deadlock installation, without modifying any game file.
 """
+import os
 import struct
 import zlib
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-OUT = HERE / "purchase-mod.vpk"
+from data import HERE, LOCAL
+
+OUT = LOCAL / "purchase-mod.vpk"
 LAYOUT = "panorama/layout/citadel_mods_purchased_panel.vxml_c"
 SCRIPT = "panorama/scripts/deadlock_helper_purchases.vts_c"
 TEMPLATE = "panorama/scripts/async.vts_c"  # game script whose wrapper is reused
@@ -141,3 +143,49 @@ def build(game, out=OUT):
     script = resource(version, [(kind, js if kind == b"DATA" else content) for kind, content in parts])
     write_vpk(out, {LAYOUT: layout, SCRIPT: script})
     return out
+
+
+def installed(game):
+    """Copies of this mod in the game and in Deadlock Mod Manager, which renames them: recognised by their content."""
+    manager = Path(os.environ["LOCALAPPDATA"]) / "dev.stormix.deadlock-mod-manager/mods"
+    addons = Path(game) / "addons"
+    found = []
+    for path in (*addons.glob("*.vpk"), *addons.glob("*/*.vpk"), *manager.glob("*/files/*.vpk")):
+        try:
+            if SCRIPT in Vpk(path).files:
+                found.append(path)
+        except (OSError, ValueError, struct.error):
+            pass  # another mod, or one part of a large archive
+    return found
+
+
+def update(game):
+    """Rebuilds the mod and replaces its installed copies. False if it was never added in Deadlock Mod Manager."""
+    copies = installed(game)
+    if copies:
+        content = build(game).read_bytes()
+    for path in copies:
+        if path.read_bytes() != content:
+            tmp = path.with_suffix(".tmp")
+            try:
+                tmp.write_bytes(content)
+                tmp.replace(path)  # refused by Windows while the game uses the file
+            finally:
+                tmp.unlink(missing_ok=True)
+    return bool(copies)
+
+
+if __name__ == "__main__":  # for development: updates the installed mod after a change to purchase_mod.js
+    from live import find_log
+    log = find_log()
+    if not log:
+        raise SystemExit("Deadlock was not found on this PC.")
+    try:
+        found = update(log.parent)
+    except PermissionError:
+        raise SystemExit("Not updated: close Deadlock, then run this again.")
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"Not updated: {e}")
+    if not found:
+        raise SystemExit("The mod is not installed: add it once with 'Add Local Mod' in Deadlock Mod Manager.")
+    print("Mod up to date in the game and in Deadlock Mod Manager.")

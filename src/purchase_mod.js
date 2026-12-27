@@ -39,11 +39,38 @@
     return text.trim().toLowerCase();
   };
 
+  // The cards are only updated once the shop is opened, which automatic purchases do not need. The shop's list of recent
+  // purchases is always up to date, but it covers all players and keeps those of previous matches.
+  var before = null; // rows already there when your inventory was last empty
+  var bought = []; // kept here, as the game drops the oldest rows
+  var hadItems = false;
+  var readRecent = function (panel, slots) {
+    if (!panel) return 0; // not loaded yet: its old rows would then pass for new ones
+    var rows = panel.FindChildrenWithClassTraverse("recentPurchase").filter(function (row) {
+      return row.BHasClass("isLocalPlayerPurchase");
+    }).map(function (row) {
+      return { name: String($.Localize("{s:recent_mod_name}", row)).trim().toLowerCase(),
+        time: String($.Localize("{s:time_purchased}", row)) };
+    });
+    if (!before || (hadItems && !slots)) {
+      before = rows.map(function (row) { return row.name + "|" + row.time; });
+      bought = [];
+    }
+    hadItems = slots > 0;
+    rows.forEach(function (row) {
+      if (row.name && row.name.indexOf("{s:") < 0 && before.indexOf(row.name + "|" + row.time) < 0
+        && bought.indexOf(row.name) < 0) bought.push(row.name);
+    });
+    return rows.length;
+  };
+
   var report = function () {
     var slots = root.FindChildrenWithClassTraverse("hasAbility").length;
     var message = { v: 2, panel: root.id, slots: slots, names: [] };
+    var panel = findShop();
+    var recent = readRecent(panel, slots);
     if (slots) {
-      var panel = findShop();
+      message.recent = bought.slice().sort();
       var owned = panel ? panel.FindChildrenWithClassTraverse("owned") : [];
       var texts = owned.map(cardName);
       message.names = texts.filter(function (name, n) {
@@ -55,6 +82,7 @@
           shop: !!panel,
           cards: panel ? panel.FindChildrenWithClassTraverse("mod_view").length : 0,
           owned: owned.length,
+          recent: recent,
           text: texts[0] || "",
         };
       }
@@ -159,38 +187,6 @@
     }
   };
 
-  // shortcut: a trial. The shop's cards are updated late, so this writes what other parts of the interface say about your
-  // items; once a real match shows which one is reliable, report() should use it and this should go.
-  var lastProbe = {};
-  var probes = 0;
-  var probe = function () {
-    if (probes++ % 5) return;
-    var top = root;
-    while (top.GetParent()) top = top.GetParent();
-    var write = function (from, panels, variables) {
-      var found = panels.slice(0, 40).map(function (panel) {
-        return variables.map(function (variable) {
-          var text = String($.Localize("{s:" + variable + "}", panel));
-          return text.indexOf("{") < 0 ? text : "";
-        }).join("|");
-      });
-      var line = JSON.stringify({ from: from, count: panels.length, found: found });
-      if (line !== lastProbe[from]) $.Msg("[DLH-PROBE] " + line);
-      lastProbe[from] = line;
-    };
-    var inside = function (id, name) {
-      var panel = top.FindChildTraverse(id);
-      return panel ? panel.FindChildrenWithClassTraverse(name) : [];
-    };
-    write("slots", root.FindChildrenWithClassTraverse("hasAbility"), ["mod_name", "ability_name", "modName"]);
-    write("hud", inside("hud_abilities", "ability_container"), ["ability_name", "mod_name"]);
-    write("recent", inside("CitadelHudHeroShop", "recentPurchase"), ["recent_mod_name", "time_purchased"]);
-    // The same item has a card in each list: perhaps only the list on screen is up to date.
-    ["ShopModsSelectedBuild", "ShopModsFiltered", "ShopModsRecommended"].forEach(function (id) {
-      write(id, inside(id, "owned"), ["mod_name"]);
-    });
-  };
-
   var tick = function () {
     if (!root || !root.IsValid()) return;
     try {
@@ -200,7 +196,6 @@
       if (at !== "other" && root.id === "ModPurchasedPanelUniversal") {
         reportDamage(at === "wait");
         reportDraft(); // even when dead: you choose between two rounds
-        if (at === "mine") probe(); // last: if it fails, the rest is already written
       }
       if (at === "other" && ++foreign > 10) return; // another player's panel: stop
     } catch (error) {

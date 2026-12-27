@@ -43,7 +43,7 @@ class LiveLog:
     def __init__(self, path):
         self.path = Path(path) if path else None
         self.sides, self.clock, self.last_seen, self.partial = {}, None, None, b""
-        self.bags, self.unread = {}, 0  # panel -> (time, filled slots, item names); number of uncertain items
+        self.bags, self.unread = {}, 0  # panel -> (time, filled slots, item names, items bought); number of uncertain items
         self.emptied, self.trusted = True, False  # inventory seen empty in this match; leftover items taken as bought again
         self.names, self.leftover = set(), set()  # last item names read; those still shown from the previous match
         self.choices = None  # (time, items to choose from) in Street Brawl
@@ -93,8 +93,8 @@ class LiveLog:
         except ValueError:
             return
         if isinstance(msg, dict) and msg.get("v") == 2:
-            self.bags[msg.get("panel")] = (now, msg.get("slots") or 0, msg.get("names") or [])
-            filled = sum(slots for _, slots, _ in self.bags.values())
+            self.bags[msg.get("panel")] = (now, msg.get("slots") or 0, msg.get("names") or [], msg.get("recent") or [])
+            filled = sum(slots for _, slots, *_ in self.bags.values())
             if msg.get("slots"):
                 self.names = set(msg.get("names") or [])
                 self.leftover &= self.names  # the shop has updated the others
@@ -109,13 +109,15 @@ class LiveLog:
 
         The shop may show items of the previous match as owned for a long time, so those are left out until enough slots
         are filled for most of them to be bought again.
-        shortcut: until then, one you buy again counts as unread; the mod would have to read the slots rather than the shop.
+        Those bought in this match are added, sold ones included: the shop only updates its cards once opened.
         """
         now = time.monotonic() if now is None else now
-        fresh = [(slots, names) for seen, slots, names in self.bags.values() if now - seen <= LIVE_TIMEOUT]
-        found = {n for _, names in fresh for n in names} - self.leftover
-        filled = sum(slots for slots, _ in fresh)
-        self.unread = abs(filled - len(found)) if self.trusted else max(0, filled - len(found))
+        fresh = [bag for seen, *bag in self.bags.values() if now - seen <= LIVE_TIMEOUT]
+        found = {n for _, names, _ in fresh for n in names} - self.leftover
+        filled = sum(slots for slots, *_ in fresh)
+        extra = len(found) - filled
+        found |= {n for *_, bought in fresh for n in bought}
+        self.unread = max(0, filled - len(found)) if extra < 0 else extra if self.trusted else 0
         # Filled but unreadable slots are not an empty inventory.
         return None if not fresh or (filled and not found) else found
 

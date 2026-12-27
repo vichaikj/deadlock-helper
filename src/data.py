@@ -7,9 +7,11 @@ from http.client import HTTPException
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-CACHE = HERE / "cache.json"
-COUNTERS = HERE / "counters"
-IMAGES = HERE / "images"
+LOCAL = HERE.parent / "local"  # specific to each PC, ignored by Git
+LOCAL.mkdir(exist_ok=True)
+CACHE = LOCAL / "cache.json"
+COUNTERS = LOCAL / "counters"
+IMAGES = LOCAL / "images"
 API = "https://api.deadlock-api.com/v1/"
 
 

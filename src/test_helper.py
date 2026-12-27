@@ -1,4 +1,4 @@
-"""Tests without network or window: python test_helper.py"""
+"""Tests without network or window: python src/test_helper.py"""
 import json
 import os
 import struct
@@ -158,6 +158,19 @@ class LogTest(unittest.TestCase):
         say(1, *old, *new)
         self.assertIsNone(self.log.bag(1))
 
+    def test_items_bought_without_opening_the_shop(self):
+        say = lambda slots, names, recent: self.add("x [DLH-ITEMS] " + json.dumps(
+            {"v": 2, "panel": "A", "slots": slots, "names": names, "recent": recent}) + "\n")
+        say(2, [], ["a", "b"])
+        self.assertEqual((self.log.bag(1), self.log.unread), ({"a", "b"}, 0))
+        say(3, [], ["a", "b"])
+        self.assertEqual((self.log.bag(1), self.log.unread), ({"a", "b"}, 1))
+        say(1, ["c"], ["a", "b", "c"])  # two were used up by an upgrade
+        self.assertEqual((self.log.bag(1), self.log.unread), ({"a", "b", "c"}, 0))
+        say(0, ["c"], [])
+        say(1, ["c"], ["c"])  # bought again in the next match, while the shop still shows the old one
+        self.assertEqual((self.log.bag(1), self.log.unread), ({"c"}, 0))
+
     def test_unreadable_items_are_not_an_empty_bag(self):
         self.add('[DLH-ITEMS] {"v": 2, "panel": "A", "slots": 1, "names": []}\n'
                  '[DLH-ITEMS] {"v": 2, "panel": "B", "slots": 0, "names": []}\n')
@@ -300,6 +313,31 @@ class ModTest(unittest.TestCase):
             m.write_vpk(Path(d) / "t.vpk", files)
             pak = m.Vpk(Path(d) / "t.vpk")
             self.assertEqual({n: pak.read(n) for n in pak.files}, files)
+
+    def test_update_replaces_only_the_installed_copies_of_this_mod(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, LOCALAPPDATA=d):
+            game, new = Path(d) / "citadel", Path(d) / "new.vpk"
+            addons, stored = game / "addons", Path(d) / "dev.stormix.deadlock-mod-manager/mods/local-1/files"
+            for folder in (addons / "profile", stored):
+                folder.mkdir(parents=True)
+            m.write_vpk(new, {m.SCRIPT: b"new"})
+            with mock.patch.object(m, "build", return_value=new) as build:
+                m.write_vpk(addons / "pak01_dir.vpk", {"a/other.vjs_c": b"1"})
+                (addons / "pak01_000.vpk").write_bytes(b"part")
+                others = {p: p.read_bytes() for p in addons.glob("*.vpk")}
+                self.assertFalse(m.update(game))
+                build.assert_not_called()
+
+                copies = [addons / "pak02_dir.vpk", addons / "local-1_purchase-mod.vpk",
+                          addons / "profile/pak01_dir.vpk", stored / "purchase-mod.vpk"]
+                for path in copies:
+                    m.write_vpk(path, {m.SCRIPT: b"old"})
+                with open(copies[0], "rb"), self.assertRaises(PermissionError):  # the game is running
+                    m.update(game)
+                self.assertEqual(list(addons.glob("*.tmp")), [])
+                self.assertTrue(m.update(game))
+            self.assertEqual({p.read_bytes() for p in copies}, {new.read_bytes()})
+            self.assertEqual({p: p.read_bytes() for p in others}, others)
 
 
 def pack(raw):
@@ -541,6 +579,17 @@ class ClickThroughTest(unittest.TestCase):
                 windll.user32.GetWindowLongW.return_value = before
                 app.let_clicks_through(on)
                 windll.user32.SetWindowLongW.assert_called_once_with(5, -20, after)
+
+
+class CursorTest(unittest.TestCase):
+    def test_hidden_pointer(self):
+        for found, flags, cursor, shown in ((1, 1, 65539, True), (1, 0, 65539, False), (1, 1, None, False), (0, 1, 65539, False)):
+            def fill(ref):
+                ref._obj.flags, ref._obj.cursor = flags, cursor
+                return found
+            with mock.patch.object(h.ctypes, "windll") as windll:
+                windll.user32.GetCursorInfo.side_effect = fill
+                self.assertEqual(h.cursor_shown(), shown)
 
 
 class TrayTest(unittest.TestCase):

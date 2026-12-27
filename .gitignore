@@ -1,14 +1,3 @@
 __pycache__/
 # Specific to each PC
-settings.json
-settings.bak
-cache.json
-cache.bak
-counters.json
-counters.bak
-counters/
-*.tmp
-purchase-mod.vpk
-images/
-matches/
-errors.log*
+local/
