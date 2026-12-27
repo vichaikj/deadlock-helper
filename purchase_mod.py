@@ -1,4 +1,5 @@
-"""Builds purchase-mod.vpk, the small interface mod that writes your items and the damage you take to console.log.
+"""Builds purchase-mod.vpk, the small interface mod that writes your items, the damage you take
+and your Street Brawl choices to console.log.
 
 It is built from your Deadlock installation, without modifying any game file.
 """
@@ -118,7 +119,10 @@ def layout_ok(pak):
 
 def outdated(game):
     """True if the mod exists here but the game has changed the layout it replaces."""
-    return OUT.exists() and not layout_ok(Vpk(Path(game) / "pak01_dir.vpk"))
+    try:
+        return OUT.exists() and not layout_ok(Vpk(Path(game) / "pak01_dir.vpk"))
+    except (OSError, ValueError, struct.error):
+        return False  # unreadable, for example while the game updates: checked again on next launch
 
 
 def build(game, out=OUT):

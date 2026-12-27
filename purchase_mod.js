@@ -1,6 +1,6 @@
 "use strict";
 
-// Writes the items YOU own and the damage YOU take to the console, as the interface already shows them.
+// Writes the items YOU own, the damage YOU take and YOUR Street Brawl choices to the console, as the interface already shows them.
 // Reads nothing hidden and triggers no action.
 (function () {
   var TAG = "[DLH-ITEMS] ";
@@ -104,13 +104,104 @@
     }
   };
 
+  // Street Brawl: the items you are asked to choose from, once their card is revealed.
+  var lastDraft = "";
+  var quietDraft = 0;
+  var draftPanel = null;
+  var draftName = function (option) {
+    var label = option.FindChildTraverse("ItemName");
+    var texts = [String($.Localize("{s:mod_name}", option))];
+    if (label) texts.push(String($.Localize("{s:mod_name}", label)), String(label.text || ""));
+    return (texts.filter(function (text) { return text && text.indexOf("{") < 0; })[0] || "").trim().toLowerCase();
+  };
+  var reportDraft = function () {
+    if (!draftPanel || !draftPanel.IsValid()) {
+      var top = root;
+      while (top.GetParent()) top = top.GetParent();
+      draftPanel = top.FindChildTraverse("ItemDraft");
+    }
+    var panel = draftPanel;
+    var has = function (name) { return panel.BHasClass(name); };
+    // The Christmas Broker shows the same panel in normal matches, hence the check of the game mode.
+    var message = { v: 1, options: [], state: [],
+      brawl: !!panel && (has("gStreetBrawl") || panel.FindChildrenWithClassTraverse("gStreetBrawl").length > 0) };
+    // Enough to understand a failed read without guessing.
+    var classes = function (from, names) { return names.filter(function (name) { return from.BHasClass(name); }).join(" "); };
+    if (panel) {
+      message.state = [panel].concat(["DraftOption1", "DraftOption2", "DraftOption3"].map(function (id) {
+        return panel.FindChildTraverse(id);
+      })).map(function (from, n) {
+        if (!from) return "missing";
+        return classes(from, n ? ["selected", "hidden", "anticipation", "dismiss", "reveal"]
+          : ["Waiting", "Finish", "ShowLogo", "NoDraftsAvailable", "christmas"]);
+      });
+    }
+    if (message.brawl && !["Waiting", "Finish", "ShowLogo", "NoDraftsAvailable", "christmas"].some(has)) {
+      var options = ["DraftOption1", "DraftOption2", "DraftOption3"].map(function (id) {
+        return panel.FindChildTraverse(id);
+      }).filter(Boolean);
+      // Once an item is chosen, the cards keep their old names for a while.
+      if (!options.some(function (option) { return option.BHasClass("selected"); })) {
+        message.options = options.filter(function (option) {
+          return !["hidden", "anticipation", "dismiss"].some(function (name) { return option.BHasClass(name); });
+        }).map(function (option) {
+          return { name: draftName(option), rare: option.BHasClass("isRare"), enhanced: option.BHasClass("isEnhanced"),
+            legendary: option.BHasClass("isLegendary"), bonus: option.BHasClass("hasBonus1") + option.BHasClass("hasBonus2") };
+        });
+      }
+    }
+    var line = JSON.stringify(message);
+    quietDraft++;
+    if (line !== lastDraft || quietDraft >= 20) {
+      $.Msg("[DLH-DRAFT] " + line);
+      lastDraft = line;
+      quietDraft = 0;
+    }
+  };
+
+  // shortcut: a trial. The shop's cards are updated late, so this writes what other parts of the interface say about your
+  // items; once a real match shows which one is reliable, report() should use it and this should go.
+  var lastProbe = {};
+  var probes = 0;
+  var probe = function () {
+    if (probes++ % 5) return;
+    var top = root;
+    while (top.GetParent()) top = top.GetParent();
+    var write = function (from, panels, variables) {
+      var found = panels.slice(0, 40).map(function (panel) {
+        return variables.map(function (variable) {
+          var text = String($.Localize("{s:" + variable + "}", panel));
+          return text.indexOf("{") < 0 ? text : "";
+        }).join("|");
+      });
+      var line = JSON.stringify({ from: from, count: panels.length, found: found });
+      if (line !== lastProbe[from]) $.Msg("[DLH-PROBE] " + line);
+      lastProbe[from] = line;
+    };
+    var inside = function (id, name) {
+      var panel = top.FindChildTraverse(id);
+      return panel ? panel.FindChildrenWithClassTraverse(name) : [];
+    };
+    write("slots", root.FindChildrenWithClassTraverse("hasAbility"), ["mod_name", "ability_name", "modName"]);
+    write("hud", inside("hud_abilities", "ability_container"), ["ability_name", "mod_name"]);
+    write("recent", inside("CitadelHudHeroShop", "recentPurchase"), ["recent_mod_name", "time_purchased"]);
+    // The same item has a card in each list: perhaps only the list on screen is up to date.
+    ["ShopModsSelectedBuild", "ShopModsFiltered", "ShopModsRecommended"].forEach(function (id) {
+      write(id, inside(id, "owned"), ["mod_name"]);
+    });
+  };
+
   var tick = function () {
     if (!root || !root.IsValid()) return;
     try {
       var at = where();
       if (at === "mine") report();
-      // Several copies of this script run: one is enough for the damage.
-      if (at !== "other" && root.id === "ModPurchasedPanelUniversal") reportDamage(at === "wait");
+      // Several copies of this script run: one is enough for the damage and the choices.
+      if (at !== "other" && root.id === "ModPurchasedPanelUniversal") {
+        reportDamage(at === "wait");
+        reportDraft(); // even when dead: you choose between two rounds
+        if (at === "mine") probe(); // last: if it fails, the rest is already written
+      }
       if (at === "other" && ++foreign > 10) return; // another player's panel: stop
     } catch (error) {
       if (String(error) !== failure) $.Msg("[DLH-ERROR] " + error);

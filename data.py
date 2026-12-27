@@ -15,12 +15,18 @@ API = "https://api.deadlock-api.com/v1/"
 
 def download(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except HTTPException as e:  # answer cut short: a network failure like any other
+        raise OSError(f"Incomplete answer ({type(e).__name__}).") from e
 
 
 def fetch(path):
-    return json.loads(download(API + path))
+    try:
+        return json.loads(download(API + path))
+    except ValueError as e:
+        raise OSError("Unreadable answer.") from e
 
 
 def read_json(path, default):
@@ -91,10 +97,11 @@ def load_assets():
 
 
 def matchups(rows, items):
-    """{item: {"buys": n, "minute": usual purchase time, "vs": {enemy: (buys, lift, win)}}}.
+    """{item: {"buys": n, "minute": usual purchase time, "win": points, "vs": {enemy: (buys, lift, win)}}}.
 
     A lift of 1.3 means "bought 30% more often against this enemy". A win of 2 means the buyer's team wins 2 points
-    more often than the item and the enemy explain on their own: a correlation, not a proof.
+    more often than the item and the enemy explain on their own: a correlation, not a proof. The item's own "win" is
+    compared with the average item.
     """
     rows = [r for r in rows if items.get(r["item_id"], {}).get("shop") and r["matches"]]
     by_enemy, by_item, everything, seconds = {}, {}, [0, 0], {}
@@ -106,7 +113,8 @@ def matchups(rows, items):
 
     def rate(total):
         return 100 * total[1] / total[0]
-    out = {i: {"buys": total[0], "minute": round(seconds[i] / total[0] / 60, 1), "vs": {}} for i, total in by_item.items()}
+    out = {i: {"buys": total[0], "minute": round(seconds[i] / total[0] / 60, 1),
+               "win": round(rate(total) - rate(everything), 3), "vs": {}} for i, total in by_item.items()}
     for r in rows:
         n, item, enemy = r["matches"], by_item[r["item_id"]], by_enemy[r["bucket"]]
         out[r["item_id"]]["vs"][r["bucket"]] = (
@@ -115,12 +123,12 @@ def matchups(rows, items):
     return out
 
 
-def load_matchups(items, hero=None):
-    """Matchups of a hero's buyers, or of everyone, over the last 30 days of normal matches.
+def load_matchups(items, hero=None, brawl=False):
+    """Matchups of a hero's buyers, or of everyone, over the last 30 days of normal or Street Brawl matches.
 
     Reused from disk for one day: the API takes about 20 s, and sometimes gives up. An old copy is then better than none.
     """
-    path = COUNTERS / f"{hero or 'all'}.json"
+    path = COUNTERS / f"{hero or 'all'}{'-brawl' if brawl else ''}.json"
     # JSON turns integer keys into text
     saved = {int(i): {**v, "vs": {int(e): tuple(x) for e, x in v["vs"].items()}}
              for i, v in read_json(path, {}).items()}
@@ -128,12 +136,16 @@ def load_matchups(items, hero=None):
         return saved
     try:
         url = API + "analytics/item-stats?bucket=enemy_hero" + (f"&hero_ids={int(hero)}" if hero else "")
+        url += "&game_mode=street_brawl" if brawl else ""
         found = matchups(json.loads(download(url, 90)), items)
-    except (OSError, HTTPException, ValueError):
+    except (OSError, ValueError):
         return saved
     if found:
-        COUNTERS.mkdir(exist_ok=True)
-        write_json(path, found)
+        try:
+            COUNTERS.mkdir(exist_ok=True)
+            write_json(path, found)
+        except OSError:
+            pass  # locked or full disk: still usable for this session
     return found or saved
 
 
@@ -152,7 +164,7 @@ def load_images(items):
                 tmp = path.with_suffix(".tmp")
                 tmp.write_bytes(data)
                 tmp.replace(path)
-        except (OSError, HTTPException):
+        except OSError:
             pass  # without an image, the overlay shows only the name; retried on next launch
     missing = [i for i, v in items.items() if v["shop"] and v.get("image") and not (IMAGES / f"{i}.png").exists()]
     with ThreadPoolExecutor(8) as pool:

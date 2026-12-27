@@ -32,19 +32,34 @@ def parse_clock(text):
 
 
 class LiveLog:
-    """Follows the [DMM-LIVE] (Deadlock Mod Manager's mod) and [DLH-ITEMS] and [DLH-DAMAGE] (purchase_mod.js) lines in console.log."""
+    """Follows the [DMM-LIVE] (Deadlock Mod Manager's mod) and [DLH-ITEMS], [DLH-DAMAGE] and [DLH-DRAFT]
+    (purchase_mod.js) lines in console.log."""
 
     TAG = "[DMM-LIVE] "
     ITEMS_TAG = "[DLH-ITEMS] "
     DAMAGE_TAG = "[DLH-DAMAGE] "
+    DRAFT_TAG = "[DLH-DRAFT] "
 
     def __init__(self, path):
         self.path = Path(path) if path else None
         self.sides, self.clock, self.last_seen, self.partial = {}, None, None, b""
-        self.bags, self.unread = {}, 0  # panel -> (time, filled slots, item names)
+        self.bags, self.unread = {}, 0  # panel -> (time, filled slots, item names); number of uncertain items
+        self.emptied, self.trusted = True, False  # inventory seen empty in this match; leftover items taken as bought again
+        self.names, self.leftover = set(), set()  # last item names read; those still shown from the previous match
+        self.choices = None  # (time, items to choose from) in Street Brawl
+        self.report = None  # last damage report read
         self.forget_damage()
-        # Start from the end: old matches do not count, and the mod repeats itself anyway.
         self.offset = self._size() or 0
+        self._replay()
+
+    def _replay(self):
+        """Reads what is already in the log, to know which items and damage belong to the previous match."""
+        try:
+            with open(self.path, "rb") as f:
+                for line in f.read(self.offset).split(b"\n"):
+                    self._line(line.decode("utf-8", "replace"), float("-inf"))  # too old for bag(), draft() and state()
+        except (OSError, TypeError):  # TypeError: no path
+            pass
 
     def _size(self):
         try:
@@ -58,6 +73,7 @@ class LiveLog:
             return
         if size < self.offset:  # the game recreated its log
             self.offset, self.partial = 0, b""
+            self.names, self.leftover, self.trusted = set(), set(), False
         if size == self.offset:
             return
         try:
@@ -78,33 +94,70 @@ class LiveLog:
             return
         if isinstance(msg, dict) and msg.get("v") == 2:
             self.bags[msg.get("panel")] = (now, msg.get("slots") or 0, msg.get("names") or [])
+            filled = sum(slots for _, slots, _ in self.bags.values())
+            if msg.get("slots"):
+                self.names = set(msg.get("names") or [])
+                self.leftover &= self.names  # the shop has updated the others
+                # Trusting them all is wrong for the names beyond the filled slots, ignoring them for the slots without a name.
+                if self.leftover and self.emptied and len(self.names) - filled < filled - len(self.names - self.leftover):
+                    self.leftover, self.trusted = set(), True
+            elif not filled:
+                self.leftover, self.emptied, self.trusted = self.names, True, False
 
     def bag(self, now=None):
-        """Names of owned items, or None if the purchase mod is silent or reads no names."""
+        """Names of owned items, or None if the purchase mod is silent or reads no names.
+
+        The shop may show items of the previous match as owned for a long time, so those are left out until enough slots
+        are filled for most of them to be bought again.
+        shortcut: until then, one you buy again counts as unread; the mod would have to read the slots rather than the shop.
+        """
         now = time.monotonic() if now is None else now
         fresh = [(slots, names) for seen, slots, names in self.bags.values() if now - seen <= LIVE_TIMEOUT]
-        found = {n for _, names in fresh for n in names}
+        found = {n for _, names in fresh for n in names} - self.leftover
         filled = sum(slots for slots, _ in fresh)
-        self.unread = max(0, filled - len(found))
+        self.unread = abs(filled - len(found)) if self.trusted else max(0, filled - len(found))
         # Filled but unreadable slots are not an empty inventory.
         return None if not fresh or (filled and not found) else found
 
+    def _draft_line(self, text, now):
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(msg, dict) and msg.get("v") == 1:
+            self.choices = (now, msg.get("options") or []) if msg.get("brawl") else None
+
+    def draft(self, now=None):
+        """The items to choose from, [] between two choices, or None outside Street Brawl.
+
+        An item is {"name", "rare", "enhanced", "legendary", "bonus"}, bonus being the number of items given with it.
+        """
+        now = time.monotonic() if now is None else now
+        return self.choices[1] if self.choices and now - self.choices[0] <= LIVE_TIMEOUT else None
+
     def forget_damage(self):
         self.past, self.life = (0, 0), (0, 0)  # (bullet damage, total damage)
+        self.stale = self.report  # last report handled: the game keeps showing it, even in the next match
+        self.died = False  # since that report
 
     def _damage_line(self, text):
         try:
             msg = json.loads(text)
         except ValueError:
             return
-        # When dead, the report may show the teammate you are watching.
-        if not isinstance(msg, dict) or msg.get("v") != 1 or msg.get("dead"):
+        if not isinstance(msg, dict) or msg.get("v") != 1:
             return
+        self.died = self.died or bool(msg.get("dead"))
         weapon, spirit, total = (msg.get(k) or 0 for k in ("weapon", "spirit", "total"))
         if not total or not weapon + spirit:
             return
-        if total < self.life[1] / 2:  # the report starts over with each life
+        self.report = weapon, spirit, total
+        # When dead, the report may show the teammate you are watching.
+        if msg.get("dead") or self.report == self.stale:
+            return
+        if self.died or total < self.life[1]:  # the report starts over with each life
             self.past = self.taken()
+        self.stale, self.died = self.report, False
         self.life = total * weapon / (weapon + spirit), total
 
     def taken(self):
@@ -115,6 +168,9 @@ class LiveLog:
         start = line.find(self.DAMAGE_TAG)
         if start >= 0:
             return self._damage_line(line[start + len(self.DAMAGE_TAG):])
+        start = line.find(self.DRAFT_TAG)
+        if start >= 0:
+            return self._draft_line(line[start + len(self.DRAFT_TAG):], now)
         start = line.find(self.ITEMS_TAG)
         if start >= 0:
             return self._items_line(line[start + len(self.ITEMS_TAG):], now)
@@ -131,6 +187,7 @@ class LiveLog:
         if clock is not None:
             if self.clock is not None and clock < self.clock - 30:
                 self.sides = {}  # new match
+                self.bags, self.leftover, self.emptied, self.trusted = {}, self.names, False, False
                 self.forget_damage()
             self.clock = clock
         self.sides[msg.get("side")] = msg.get("players") or []

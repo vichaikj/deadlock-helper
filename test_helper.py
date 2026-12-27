@@ -2,8 +2,11 @@
 import json
 import os
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest import mock
 
@@ -117,6 +120,44 @@ class LogTest(unittest.TestCase):
         self.assertEqual((self.log.bag(3), self.log.unread), (set(), 0))
         self.assertIsNone(self.log.bag(63))
 
+    def test_items_left_from_the_previous_match_are_ignored(self):
+        say = lambda slots, *names: self.add("x [DLH-ITEMS] " + json.dumps({"v": 2, "panel": "A", "slots": slots, "names": names}) + "\n")
+        say(2, "a", "b")
+        say(0)
+        say(1, "a", "b")
+        self.assertEqual((self.log.bag(1), self.log.unread), (None, 1))
+        say(2, "a", "b", "c")
+        self.assertEqual((self.log.bag(1), self.log.unread), ({"c"}, 1))
+        self.log = live.LiveLog(self.path)  # overlay restarted during the match
+        self.assertIsNone(self.log.bag(1))
+        say(1, "a", "c")  # the shop updated "b"
+        say(2, "a", "b", "c")
+        self.assertEqual(self.log.bag(1), {"b", "c"})
+        self.add(line("friendly", [player(14, me=True)], "30:00") + line("friendly", [player(14, me=True)], "0:05"))
+        self.assertIsNone(self.log.bag(1))
+        say(3, "a", "b", "c")  # sent before the game emptied the inventory
+        self.assertIsNone(self.log.bag(1))
+
+    def test_same_build_bought_again_is_recognized_once_most_slots_are_filled(self):
+        """Counts of a real match: 11 items left from the previous one, 2 new ones."""
+        old, new = [f"old {n}" for n in range(11)], ["x", "y"]
+        say = lambda slots, *names: self.add("x [DLH-ITEMS] " + json.dumps({"v": 2, "panel": "A", "slots": slots, "names": names}) + "\n")
+        self.add(line("friendly", [player(14, me=True)], "30:00"))
+        say(11, *old)
+        self.add(line("friendly", [player(14, me=True)], "0:05"))
+        say(11, *old)  # not emptied yet: still the previous match
+        self.assertIsNone(self.log.bag(1))
+        say(0)
+        say(7, *old, *new)
+        self.assertEqual((self.log.bag(1), self.log.unread), ({"x", "y"}, 5))
+        say(8, *old, *new)
+        self.assertEqual((self.log.bag(1), self.log.unread), ({*old, *new}, 5))
+        say(7, *old, *new)  # one sold: no going back
+        self.assertEqual(self.log.bag(1), {*old, *new})
+        say(0)
+        say(1, *old, *new)
+        self.assertIsNone(self.log.bag(1))
+
     def test_unreadable_items_are_not_an_empty_bag(self):
         self.add('[DLH-ITEMS] {"v": 2, "panel": "A", "slots": 1, "names": []}\n'
                  '[DLH-ITEMS] {"v": 2, "panel": "B", "slots": 0, "names": []}\n')
@@ -137,6 +178,26 @@ class LogTest(unittest.TestCase):
         self.log.forget_damage()
         self.assertEqual(self.log.taken(), (0, 0))
 
+    def test_each_death_counts_even_if_the_next_report_is_similar_or_larger(self):
+        """Reports of a real match."""
+        for weapon, spirit, total in ((57, 42, 4242), (26, 73, 2005), (26, 73, 3091), (32, 67, 5938), (5, 94, 4004)):
+            before = self.log.taken()[1]
+            self.assertEqual(self.hurt(1, 99, 700, dead=True)[1], before)  # still being filled in
+            self.assertEqual(self.hurt(weapon, spirit, total)[1], before + total)
+            self.assertEqual(self.hurt(weapon, spirit, total)[1], before + total)  # repeated by the mod
+        self.hurt(5, 94, 4004, dead=True)
+        self.assertEqual(self.hurt(5, 94, 4004)[1], 19280)  # died, but the report has not changed yet
+
+    def test_restarted_overlay_knows_the_damage_of_this_match_only(self):
+        self.add(line("friendly", [player(14, me=True)], "30:00"))
+        self.hurt(50, 50, 400)
+        self.add(line("friendly", [player(14, me=True)], "0:05"))
+        self.log = live.LiveLog(self.path)
+        self.assertEqual(self.hurt(50, 50, 400), (0, 0))  # the old report, still shown
+        self.hurt(0, 100, 90)
+        self.log = live.LiveLog(self.path)
+        self.assertEqual(self.hurt(0, 100, 90), (0, 90))
+
     def test_unusable_damage_is_ignored(self):
         self.hurt(50, 50, 400)
         self.assertEqual(self.hurt(100, 0, 900, dead=True), (200, 400))
@@ -150,6 +211,22 @@ class LogTest(unittest.TestCase):
         self.hurt(50, 50, 400)
         self.add(line("friendly", [player(14, me=True)], "0:05"))
         self.assertEqual(self.log.taken(), (0, 0))
+        self.assertEqual(self.hurt(50, 50, 400), (0, 0))  # the old report, still shown
+        self.assertEqual(self.hurt(0, 100, 90), (0, 90))
+        self.assertEqual(self.hurt(50, 50, 400), (200, 400))
+
+
+    def test_street_brawl_choices(self):
+        card = {"name": "decay", "rare": True, "enhanced": False, "legendary": False, "bonus": 0}
+        say = lambda **more: "x [DLH-DRAFT] " + json.dumps({"v": 1, "brawl": True, "options": [], **more}) + "\n"
+        self.assertIsNone(self.log.draft(0))
+        self.add(say(options=[card]))
+        self.assertEqual(self.log.draft(1), [card])
+        self.assertIsNone(self.log.draft(61))
+        self.add(say() + "[DLH-DRAFT] {oops\n[DLH-DRAFT] []\n", 2)
+        self.assertEqual(self.log.draft(2), [])  # chosen
+        self.add(say(brawl=False), 3)
+        self.assertIsNone(self.log.draft(3))
 
 
 class RecorderTest(unittest.TestCase):
@@ -301,6 +378,19 @@ class FollowGameTest(unittest.TestCase):
         self.follow(2)
         self.assertEqual(self.app.current, 1)
 
+    def test_choosing_another_build_of_the_hero_keeps_the_match(self):
+        self.app.log.life = 500, 1000
+        self.app.select(2)
+        self.assertEqual((self.app.current, self.app.owned, self.app.log.taken()), (2, {5}, (500, 1000)))
+        self.app.select(3)
+        self.assertEqual((self.app.current, self.app.owned, self.app.log.taken()), (3, set(), (0, 0)))
+
+    def test_removed_build_gives_way_to_the_same_hero_and_the_last_one_stays(self):
+        self.app.current = 2
+        for current, left in ((1, [1, 3]), (3, [3]), (3, [3])):
+            self.app.remove_build()
+            self.assertEqual((self.app.current, list(self.app.builds)), (current, left))
+
     def test_other_hero_starts_over(self):
         self.follow(3, hero=10)
         self.assertEqual((self.app.current, self.app.owned), (3, set()))
@@ -320,6 +410,154 @@ class FollowGameTest(unittest.TestCase):
         self.assertEqual(self.app.current, 1)
         self.follow(9, answer={"id": 9, "hero": 14})
         self.assertEqual((self.app.current, self.app.status), (9, ""))
+
+
+class ErrorTest(unittest.TestCase):
+    def setUp(self):
+        self.app = a = h.App.__new__(h.App)  # no window
+        a.root, a.tray, a.jobs = mock.Mock(), mock.Mock(), h.queue.Queue()
+        a.builds, a.current, a.enemies, a.owned, a.clock, a.key, a.key_code = {}, None, [], set(), None, "F8", 0x77
+
+    def test_quits_even_if_settings_cannot_be_saved(self):
+        with mock.patch.object(h, "write_json", side_effect=PermissionError):
+            self.app.quit()
+        self.app.root.destroy.assert_called_once_with()
+
+    def test_an_error_does_not_stop_the_loop(self):
+        self.app.jobs.put(mock.Mock(side_effect=RuntimeError))
+        with self.assertRaises(RuntimeError):
+            self.app.tick()
+        self.app.root.after.assert_called_once_with(100, self.app.tick)
+
+
+class LoadingTest(unittest.TestCase):
+    """Network failures while loading."""
+
+    def setUp(self):
+        self.app = a = h.App.__new__(h.App)  # no window
+        a.root, a.run, a.save, a.log = mock.Mock(), mock.Mock(), mock.Mock(), live.LiveLog(None)
+        a.builds, a.current, a.matchups, a.asked = {1: {"id": 1}}, 1, {}, {(14, False)}
+
+    def load(self, assets=(ITEMS, HEROES), build=OSError()):
+        with mock.patch.object(h, "load_assets", side_effect=[assets]), mock.patch.object(h, "load_build", side_effect=[build]):
+            self.app.load_all()()
+            if self.app.run.called:
+                self.app.load_builds()()
+
+    def test_cut_or_unreadable_answer_uses_the_copy_on_disk(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(data, "CACHE", Path(d) / "c.json"), \
+                mock.patch.object(data.urllib.request, "urlopen") as get:
+            data.write_json(data.CACHE, {"items": ITEMS, "heroes": HEROES})
+            read = get.return_value.__enter__.return_value.read
+            for answer in ({"side_effect": IncompleteRead(b"")}, {"side_effect": None, "return_value": b"<html>"}):
+                read.configure_mock(**answer)
+                self.assertEqual(data.load_assets(), (ITEMS, HEROES))
+                self.assertRaises(OSError, data.load_build, 1)
+
+    def test_failed_build_keeps_its_copy_and_the_rest(self):
+        self.load()
+        self.assertEqual((self.app.items, self.app.builds), (ITEMS, {1: {"id": 1}}))
+        self.app.root.after.assert_not_called()
+
+    def test_nothing_to_show_is_retried(self):
+        self.load(assets=OSError())
+        self.app.builds = {}
+        self.load()
+        self.assertEqual(self.app.root.after.mock_calls, [mock.call(60000, self.app.run, work)
+                                                          for work in (self.app.load_all, self.app.load_builds)])
+
+    def test_build_removed_while_it_was_refreshed_stays_removed(self):
+        self.app.builds[2] = {"id": 2}
+        with mock.patch.object(h, "load_build", side_effect=lambda i: {"id": i, "new": True}):
+            apply = self.app.load_builds()
+        del self.app.builds[2]
+        apply()
+        self.assertEqual(self.app.builds, {1: {"id": 1, "new": True}})
+
+    def test_only_unexpected_errors_are_logged(self):
+        self.app.jobs = h.queue.Queue()
+        for error, words, logged in ((OSError(), "Network", 0), (ValueError("No build"), "No build", 0), (KeyError(), "errors.log", 1)):
+            with mock.patch.object(h.threading, "Thread") as thread, mock.patch.object(h.logging, "exception") as log:
+                h.App.run(self.app, mock.Mock(side_effect=error))
+                thread.call_args.kwargs["target"]()
+            self.app.jobs.get_nowait()()
+            self.assertIn(words, self.app.status)
+            self.assertEqual((log.call_count, self.app.jobs.empty()), (logged, True))
+
+    def test_missing_statistics_are_asked_again(self):
+        for found, times in (({}, 1), ({6: {}}, 1)):
+            self.app.items = ITEMS
+            with mock.patch.object(h, "load_matchups", return_value=found):
+                self.app.load_matchups(14, False)()
+            self.assertEqual(self.app.root.after.call_count, times)
+
+    def test_unreadable_game_files_do_not_stop_loading(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "OUT", Path(d)):
+            self.assertFalse(m.outdated(d))  # missing
+            for content in (b"", b"x" * 40, struct.pack("<3I", 0x55AA1234, 1, 99) + b"txt\0a\0b\0"):
+                (Path(d) / "pak01_dir.vpk").write_bytes(content)
+                self.assertFalse(m.outdated(d))
+
+
+class InstanceTest(unittest.TestCase):
+    def test_second_launch_is_refused(self):
+        name = f"DeadlockHelperTest{os.getpid()}"
+        self.assertTrue(h.first_instance(name))
+        code = f"import sys, helper; sys.exit(helper.first_instance({name!r}))"
+        self.assertEqual(subprocess.run([sys.executable, "-c", code], cwd=h.HERE).returncode, 0)
+
+
+class NewMatchTest(unittest.TestCase):
+    def test_button_does_not_tick_the_same_items_again(self):
+        a = h.App.__new__(h.App)  # no window
+        a.log, a.purchases, a.save = live.LiveLog(None), live.Purchases(), lambda: None
+        a.owned = a.purchases.update({"headhunter"}, ITEMS, 0)[0]
+        self.assertEqual(a.owned, {2})
+        a.clear_match()
+        self.assertEqual((a.owned, a.purchases.update({"headhunter"}, ITEMS, 1)[0]), (set(), set()))
+        self.assertEqual(a.purchases.update({"headhunter", "weapon shielding"}, ITEMS, 2)[0], {5})
+
+
+class KeyTest(unittest.TestCase):
+    def test_pressed_key_becomes_the_shortcut(self):
+        app = h.App.__new__(h.App)  # no window
+        app.hotkey, app.save, app.fill_dialog = mock.Mock(), mock.Mock(), mock.Mock()
+        app.hotkey.set.return_value = True
+        app.key_pressed(mock.Mock(keysym="Shift_L", keycode=0x10))  # still waiting for the real key
+        app.hotkey.set.assert_not_called()
+        app.key_pressed(mock.Mock(keysym="k", keycode=0x4B))
+        self.assertEqual((app.key, app.key_code), ("K", 0x4B))
+        app.hotkey.set.assert_called_with(0x4B)
+        app.key_pressed(mock.Mock(keysym="Escape", keycode=0x1B))
+        self.assertEqual((app.key, app.key_code), ("None", None))
+
+
+class ClickThroughTest(unittest.TestCase):
+    def test_only_the_mouse_style_changes(self):
+        app = h.App.__new__(h.App)  # no window
+        app.hwnd = 5
+        for on, before, after in ((True, 0x08080088, 0x080800A8), (False, 0x080800A8, 0x08080088)):
+            with mock.patch.object(h.ctypes, "windll") as windll:
+                windll.user32.GetWindowLongW.return_value = before
+                app.let_clicks_through(on)
+                windll.user32.SetWindowLongW.assert_called_once_with(5, -20, after)
+
+
+class TrayTest(unittest.TestCase):
+    def test_clicks(self):
+        t = h.Tray.__new__(h.Tray)  # no icon
+        t.on_flip, t.menu, t.notify, t.user32 = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+        t.restarted, t.data = 0xC123, h.NotifyIcon()
+        t.handle(5, t.CLICK, 1, 0x0200)  # the mouse only moves over the icon
+        t.on_flip.assert_not_called()
+        t.handle(5, t.CLICK, 1, 0x0202)
+        t.on_flip.assert_called_once_with()
+        t.menu.assert_not_called()
+        t.handle(5, t.CLICK, 1, 0x0205)
+        t.menu.assert_called_once_with(5)
+        t.notify.assert_not_called()
+        t.handle(5, t.restarted, 0, 0)  # the icon comes back when the taskbar restarts
+        t.notify.assert_called_once_with(0, t.data)
 
 
 class ImagesTest(unittest.TestCase):
@@ -423,6 +661,31 @@ class MatchupTest(unittest.TestCase):
         self.assertEqual(self.ids(mine, 20, everyone=self.stats(i6=(10 ** 6, {20: (1, 3)}))), [6])
 
 
+class DraftTest(unittest.TestCase):
+    ITEMS, HEROES = MatchupTest.ITEMS, MatchupTest.HEROES
+
+    def rank(self, *options, vs=None, **wins):
+        """wins: i6=1 means 1 point more than the average item; vs: {item: {enemy: (lift, win)}}"""
+        mine = {int(k[1:]): {"buys": 10 ** 9, "win": w, "vs": {e: (10 ** 9, *v) for e, v in (vs or {}).get(int(k[1:]), {}).items()}}
+                for k, w in wins.items()}
+        return advice.rank_draft([{"name": n, **more} for n, more in options], [{"hero": 20, "souls": None}],
+                                 self.ITEMS, self.HEROES, mine)
+
+    def test_wins_then_enhanced_then_enemies_decide(self):
+        a, b = ("knockdown", {}), ("decay", {})
+        self.assertEqual([r[0] for r in self.rank(a, b, i6=1, i7=0)], [6, 7])
+        self.assertEqual([r[0] for r in self.rank(a, ("decay", {"enhanced": True}), i6=1, i7=0)], [7, 6])
+        ranked = self.rank(a, b, i6=1, i7=0, vs={7: {20: (1, 3)}})
+        self.assertEqual([r[0] for r in ranked], [7, 6])
+        self.assertIn("good against H20", ranked[0][3])
+
+    def test_legendary_is_ranked_and_unknown_comes_last(self):
+        ranked = self.rank(("???", {"rare": True, "bonus": 1}), ("shrink ray", {"legendary": True}), i9=-5)
+        self.assertEqual([r[0] for r in ranked], [9, None])
+        self.assertEqual(ranked[1][2], None)
+        self.assertIn("rare · +1 bonus item · not recognized", ranked[1][3])
+
+
 class OrderTest(unittest.TestCase):
     """Build items against match items, on one scale."""
     ITEMS, HEROES = MatchupTest.ITEMS, MatchupTest.HEROES
@@ -464,6 +727,71 @@ class OrderTest(unittest.TestCase):
         self.assertIsNone(advice.stage({**match, "clock": None}))
 
 
+class SurviveTest(unittest.TestCase):
+    """Damage or defense first."""
+    MINE = {1: {"buys": 100, "minute": 3, "vs": {}}, 4: {"buys": 50, "minute": 20, "vs": {}}}
+    SPIRIT, MIXED = (1000, 10000), (5000, 10000)
+
+    def ask(self, taken, owned=(), now=20, mine=MINE):
+        known = BUILD, [{"hero": 20, "souls": None}], set(owned), ITEMS, MatchupTest.HEROES, taken, mine, None, now
+        return advice.advise(*known)[1], advice.survive(*known)
+
+    def test_one_sided_damage_without_defense_goes_before_the_build(self):
+        tips, (urgent, _) = self.ask(self.SPIRIT)
+        self.assertEqual(([i for i, _ in tips][:2], urgent), ([4, 1], 4))
+        self.assertIn("survive first: 90% of the damage you take is spirit", tips[0][1])
+
+    def test_otherwise_the_build_goes_first_and_it_says_why(self):
+        for more, words in (({"owned": [4]}, "already have"), ({"now": 5}, "early"), ({"taken": self.MIXED}, "No damage type")):
+            tips, (urgent, verdict) = self.ask(**{"taken": self.SPIRIT, **more})
+            self.assertEqual((tips[0][0], urgent), (1, None), words)
+            self.assertIn(words, verdict)
+
+    def test_missing_statistics_are_not_called_early(self):
+        for mine in (None, {1: {"buys": 100, "minute": 3, "vs": {}}}):
+            self.assertIn("statistics", self.ask(self.SPIRIT, now=40, mine=mine)[1][1])
+
+    def test_silent_until_enough_damage_is_read(self):
+        self.assertEqual(self.ask((0, 2000))[1], (None, ""))
+
+    def test_most_bought_defense_that_is_not_out_of_date(self):
+        mine = {3: {"buys": 90, "minute": 5, "vs": {}}, 5: {"buys": 50, "minute": 30, "vs": {}}}
+        self.assertEqual(self.ask((9000, 10000), now=18, mine=mine)[1][0], 3)
+        self.assertEqual(self.ask((9000, 10000), now=30, mine=mine)[1][0], 5)
+
+
+class LateGameTest(unittest.TestCase):
+    ITEMS = {**MatchupTest.ITEMS, **{i: {"name": f"T4 {i}", "cost": 6400, "slot": "spirit", "shop": True, "parts": []}
+                                     for i in (30, 31, 32, 33, 34)}}
+    BUILD = {**BUILD, "categories": [
+        {"name": "Late", "optional": False, "mods": [{"id": 2, "note": ""}, {"id": 30, "note": ""}]},
+        {"name": "Options", "optional": True, "mods": [{"id": n, "note": ""} for n in (3, 31, 32)]}]}
+
+    def t4(self, owned=(), hero=20, stats=True, **wins):
+        mine = MatchupTest.stats(**{k: (10 ** 6, {20: (1, win)}) for k, win in wins.items()}) if stats else None
+        return advice.advise(self.BUILD, [{"hero": hero, "souls": None}], {2, *owned}, self.ITEMS, MatchupTest.HEROES,
+                             mine=mine, now=60, t4=True)[1]
+
+    def test_build_options_are_ranked_and_other_items_must_stand_out(self):
+        tips = self.t4(i3=9, i30=9, i31=-1, i32=1, i33=1, i34=3)
+        self.assertEqual([i for i, _ in tips], [34, 32, 31])
+        self.assertIn("no clear edge", tips[2][1])
+        self.assertNotIn("no clear edge", tips[0][1])
+
+    def test_owned_item_leaves_the_list(self):
+        self.assertEqual([i for i, _ in self.t4(owned=[32], i31=0, i32=1)], [31])
+
+    def test_nothing_without_enemies_or_statistics(self):
+        self.assertEqual((self.t4(hero=777, i31=9), self.t4(stats=False)), ([], []))
+
+    def test_late_by_the_clock_or_by_the_build(self):
+        self.assertFalse(advice.is_late(self.BUILD, set(), self.ITEMS, None))
+        self.assertFalse(advice.is_late(self.BUILD, set(), self.ITEMS, 29))
+        self.assertTrue(advice.is_late(self.BUILD, set(), self.ITEMS, 30))
+        self.assertTrue(advice.is_late(self.BUILD, {2}, self.ITEMS, None))  # only the T4 is left
+        self.assertTrue(advice.is_late(self.BUILD, {2, 30}, self.ITEMS, None))
+
+
 class MatchupDataTest(unittest.TestCase):
     ROWS = [{"item_id": i, "bucket": b, "matches": n, "wins": w, "avg_buy_time_s": 60 * b} for i, b, n, w in
             ((6, 20, 30, 24), (1, 20, 70, 35), (6, 21, 10, 5), (1, 21, 90, 45), (999, 21, 5000, 1), (1, 22, 0, 0))]
@@ -472,6 +800,7 @@ class MatchupDataTest(unittest.TestCase):
         found = data.matchups(self.ROWS, MatchupTest.ITEMS)
         self.assertEqual(sorted(found), [1, 6])
         self.assertEqual((found[6]["buys"], found[6]["minute"]), (40, 20.2))
+        self.assertEqual(found[6]["win"], 72.5 - 54.5)
         self.assertEqual(found[6]["vs"][20], (30, 1.5, 80 - 72.5 - 59 + 54.5))
 
     def test_kept_one_day_per_hero_and_an_old_copy_survives_a_failure(self):
@@ -487,6 +816,8 @@ class MatchupDataTest(unittest.TestCase):
             get.side_effect = OSError()
             self.assertEqual(data.load_matchups(MatchupTest.ITEMS, 14), found)
             self.assertEqual(data.load_matchups(MatchupTest.ITEMS, 15), {})
+            self.assertEqual(data.load_matchups(MatchupTest.ITEMS, 14, True), {})  # not the normal matches' copy
+            self.assertIn("game_mode=street_brawl", get.call_args[0][0])
 
 
 if __name__ == "__main__":
