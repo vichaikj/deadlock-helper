@@ -363,6 +363,15 @@ class ModTest(unittest.TestCase):
             pak = m.Vpk(Path(d) / "t.vpk")
             self.assertEqual({n: pak.read(n) for n in pak.files}, files)
 
+    def test_build_puts_the_script_and_layout_in_the_mod(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "layout_ok", return_value=True):
+            original = m.resource(3, [(b"RED2", b"abc"), (b"DATA", b"game")])
+            m.write_vpk(Path(d) / "pak01_dir.vpk", {m.LAYOUT: original, m.TEMPLATE: original})
+            m.build(d, Path(d) / "mod.vpk")
+            mod = m.Vpk(Path(d) / "mod.vpk")
+            self.assertEqual(m.blocks(mod.read(m.SCRIPT)), (3, [(b"RED2", b"abc"), (b"DATA", m.script())]))
+            self.assertIn(m.LAYOUT_XML.encode(), mod.read(m.LAYOUT))
+
     PLAIN = (b'"GameInfo"\r\n{\r\n\tFileSystem\r\n\t{\r\n\t\t// Search paths are relative\r\n\t\tSearchPaths\r\n\t\t{\r\n'
              b'\t\t\t// (e.g. citadel_vo_*LANGUAGE*)\r\n\t\t\tGame_UILanguage\t\tcitadel_*LANGUAGE*\r\n\r\n'
              b'\t\t\tGame\t\t\t\tcitadel\r\n\t\t\tGame\t\t\t\tcore\r\n\t\t}\r\n\t}\r\n}\r\n\xff')

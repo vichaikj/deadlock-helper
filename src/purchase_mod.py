@@ -154,8 +154,8 @@ def build(game, out):
     ])
     js = script()
     version, parts = blocks(pak.read(TEMPLATE))
-    script = resource(version, [(kind, js if kind == b"DATA" else content) for kind, content in parts])
-    write_vpk(out, {LAYOUT: layout, SCRIPT: script})
+    compiled = resource(version, [(kind, js if kind == b"DATA" else content) for kind, content in parts])
+    write_vpk(out, {LAYOUT: layout, SCRIPT: compiled})
 
 
 def without_mod(info):
