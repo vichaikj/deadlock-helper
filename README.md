@@ -11,6 +11,9 @@ game memory and sends no key presses. The mod it installs only writes what the i
 1. Start `DeadlockHelper.exe`: it needs no other file. It is not signed, so Windows may warn you: click "More info",
    then "Run anyway" if you trust whoever sent it to you.
 2. In Steam, open Deadlock's properties and add `-condebug` to the launch options: the game then writes `console.log`.
+
+   ![Steam: right-click Deadlock, Properties, General, then type -condebug in the launch options](docs/launch-option.gif)
+
 3. With Deadlock closed, open the overlay's Settings and click "Install the mod".
 
 The overlay reminds you of steps 2 and 3 until they are done. When a new version is out, it shows an "Update to..." button, which

@@ -1,11 +1,8 @@
-**Tu as déjà la version 1.2 ou plus récente ?** Clique sur le bouton « Update to… » de l'overlay, rien à télécharger ici. Si le téléchargement échoue depuis la 1.2, relance l'application et réessaie : ce problème est corrigé depuis la 1.2.1.
+Windows only. No Python needed.
 
-**Nouveau dans la 1.2.2 :** le bouton **Install the mod** fonctionne de nouveau. Depuis la 1.1, il affichait « Unexpected error (UnboundLocalError) ».
+1. Download and run `DeadlockHelper.exe`. The app is not signed: if Windows warns you, click "More info", then "Run anyway".
+2. Steam > Deadlock properties > launch options: add `-condebug`.
 
-**Première installation, ou version 1.0 ou 1.1** (Windows, pas besoin de Python) :
+   ![Steam: right-click Deadlock, Properties, General, then type -condebug in the launch options](https://raw.githubusercontent.com/vichaikj/deadlock-helper/main/docs/launch-option.gif)
 
-1. Télécharge `DeadlockHelper.exe` ci-dessous et lance-le. Il remplace le dossier des versions 1.0 et 1.1, que tu peux supprimer : tes réglages sont conservés. L'application n'est pas signée : si Windows t'avertit, clique sur « Informations complémentaires », puis « Exécuter quand même ».
-2. Dans Steam, ouvre les propriétés de Deadlock et ajoute `-condebug` aux options de lancement.
-3. Jeu fermé, ouvre **Settings** dans l'overlay et clique sur **Install the mod**. Cela ajoute un dossier et jusqu'à trois lignes au fichier `gameinfo.gi` du jeu ; **Remove the mod** annule tout.
-
-F8 affiche ou cache l'overlay.
+3. Close game. In overlay: **Settings** > **Install the mod**. Adds one folder and up to three lines to game's `gameinfo.gi`. **Remove the mod** undoes all.
