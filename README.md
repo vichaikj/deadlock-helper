@@ -13,8 +13,8 @@ game memory and sends no key presses. The mod it installs only writes what the i
 2. In Steam, open Deadlock's properties and add `-condebug` to the launch options: the game then writes `console.log`.
 3. With Deadlock closed, open the overlay's Settings and click "Install the mod".
 
-The overlay reminds you of steps 2 and 3 until they are done. To update, quit the overlay, replace the extracted folder with the
-new one and click "Install the mod" again: your settings are kept.
+The overlay reminds you of steps 2 and 3 until they are done. When a new version is out, it shows an "Update to..." button, which
+downloads it, restarts the overlay and keeps your settings. Version 1.0 has no such button: replace its folder by hand once.
 
 To run it from the code instead of step 1, install [Python 3.12](https://www.python.org/downloads/) or later, with "Add python.exe
 to PATH" ticked, and start `Start Deadlock Helper.bat`. `Build Zip.bat` creates the zip in `dist/`.
@@ -59,7 +59,7 @@ loads it. "Remove the mod" undoes both. It works with or without Deadlock Mod Ma
 
 - Settings shows whether it is installed. The game only loads it when it starts.
 - A game update or a mod manager can turn it off. The overlay then tells you to click "Install the mod" again.
-- Also click it again, or run `Update Mod.bat`, when `src/purchase_mod.js` changes.
+- After an update, the overlay tells you if the mod must be installed again. `Update Mod.bat` does it from the code.
 - If you added an older version in Deadlock Mod Manager, remove it there.
 
 ## Known limits
@@ -83,7 +83,11 @@ The code is in `src/`:
 | `data.py` | Items, heroes, builds and statistics from the API |
 | `game_builds.py` | Decodes the game's file of last used builds |
 | `purchase_mod.py`, `purchase_mod.js` | Create and install the mod |
+| `update.py` | Updates the exe from the latest GitHub release |
 | `test_helper.py` | Tests: `python src/test_helper.py` |
+
+To publish a version, change `VERSION` in `update.py`, then push a tag with the same number, such as `v1.2`: GitHub tests the code,
+builds the zip and creates the release.
 
 Kept on this PC in `local/`, ignored by Git, or in `%LOCALAPPDATA%\DeadlockHelper` with the exe: `settings.json`, `cache.json`, `counters/`, `images/`, `matches/` (your matches, without
 player names) and `errors.log` (unexpected errors).

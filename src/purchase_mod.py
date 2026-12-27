@@ -17,6 +17,7 @@ MARK = b"// Deadlock Helper"  # ends each line added to gameinfo.gi
 
 NOT_INSTALLED, TURNED_OFF, OUT_OF_DATE = "Not installed", "Turned off", "Out of date"
 INSTALLED = "Installed (loaded when Deadlock starts)"
+OLD = "Installed, but older than the overlay"
 LAYOUT = "panorama/layout/citadel_mods_purchased_panel.vxml_c"
 SCRIPT = "panorama/scripts/deadlock_helper_purchases.vts_c"
 TEMPLATE = "panorama/scripts/async.vts_c"  # game script whose wrapper is reused
@@ -136,6 +137,10 @@ def mod_path(game):
     return Path(game) / FOLDER / "pak01_dir.vpk"
 
 
+def script():
+    return (HERE / "purchase_mod.js").read_bytes().replace(b"\r\n", b"\n")  # the same on every PC, whatever Git does
+
+
 def build(game, out):
     pak = Vpk(Path(game) / "pak01_dir.vpk")
     if not layout_ok(pak) or TEMPLATE not in pak.files:
@@ -147,7 +152,7 @@ def build(game, out):
         (b"RED2", dict(parts)[b"RED2"]),
         (b"DATA", struct.pack("<IH", zlib.crc32(xml), 0) + xml),
     ])
-    js = (HERE / "purchase_mod.js").read_bytes()
+    js = script()
     version, parts = blocks(pak.read(TEMPLATE))
     script = resource(version, [(kind, js if kind == b"DATA" else content) for kind, content in parts])
     write_vpk(out, {LAYOUT: layout, SCRIPT: script})
@@ -206,7 +211,10 @@ def status(game):
             return NOT_INSTALLED
         if not layout_ok_in(pak, pak.stat().st_mtime_ns):
             return OUT_OF_DATE
-        return INSTALLED if MARK in (Path(game) / "gameinfo.gi").read_bytes() else TURNED_OFF
+        if MARK not in (Path(game) / "gameinfo.gi").read_bytes():
+            return TURNED_OFF
+        mod = mod_path(game).read_bytes()  # not compressed
+        return INSTALLED if script() in mod and LAYOUT_XML.encode() in mod else OLD
     except (OSError, ValueError, struct.error):
         return None
 

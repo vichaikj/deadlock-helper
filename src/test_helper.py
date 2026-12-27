@@ -18,6 +18,7 @@ import helper as h
 import live
 import purchase_mod as m
 import threats
+import update
 
 ITEMS = {
     1: {"name": "Headshot Booster", "cost": 800, "slot": "weapon", "shop": True, "parts": []},
@@ -421,7 +422,8 @@ class ModTest(unittest.TestCase):
         game = self.game(self.PLAIN)
         pak = game / "pak01_dir.vpk"
         pak.write_bytes(b"")
-        with mock.patch.object(m, "Vpk"), mock.patch.object(m, "layout_ok", return_value=True) as layout_ok:
+        with mock.patch.object(m, "Vpk"), mock.patch.object(m, "layout_ok", return_value=True) as layout_ok, \
+                mock.patch.object(m, "build", side_effect=lambda _, out: out.write_bytes(m.script() + m.LAYOUT_XML.encode())):
             self.assertEqual(m.status(game), m.NOT_INSTALLED)
             m.install(game)
             self.assertEqual(m.status(game), m.INSTALLED)
@@ -429,6 +431,8 @@ class ModTest(unittest.TestCase):
             self.assertEqual(m.status(game), m.TURNED_OFF)
             m.install(game)
             self.assertEqual((m.status(game), layout_ok.call_count), (m.INSTALLED, 1))
+            with mock.patch.object(m, "script", return_value=b"newer"):
+                self.assertEqual(m.status(game), m.OLD)
             layout_ok.return_value = False
             os.utime(pak, (0, 0))
             self.assertEqual(m.status(game), m.OUT_OF_DATE)
@@ -761,6 +765,63 @@ class LanguageTest(unittest.TestCase):
             self.assertEqual(live.game_language(log), "french")
             manifest.write_text("{}")
             self.assertEqual(live.game_language(log), "german")
+
+
+class UpdateTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        self.source, self.exe = self.dir / "new", self.dir / "app" / "Renamed.exe"
+        for folder, exe, content in (self.source, update.EXE, "new"), (self.exe.parent, self.exe.name, "old"):
+            (folder / "_internal").mkdir(parents=True)
+            (folder / "_internal" / content).write_text(content)
+            (folder / exe).write_text(content)
+        (self.exe.parent / "mine.txt").write_text("kept")
+
+    def app(self):
+        return self.exe.read_text(), sorted(str(p.relative_to(self.exe.parent)) for p in self.exe.parent.rglob("*"))
+
+    def test_only_a_newer_release_is_offered(self):
+        def answer(tag, name=update.ZIP):
+            return json.dumps({"tag_name": tag, "assets": [{"name": name, "digest": "d"}]}).encode()
+        with mock.patch.object(update, "VERSION", "1.9"):
+            for content, want in ((answer("v1.10"), ("1.10", "d")), (answer("v1.9"), None), (answer("v1.8"), None), (answer("beta"), None),
+                                  (answer("v2.0", "other.zip"), None), (b"{}", None), (b"[]", None), (b"<html>", None), (OSError(), None)):
+                with mock.patch.object(update, "download", side_effect=[content]):
+                    self.assertEqual(update.find(), want, content)
+
+    def test_damaged_download_is_refused(self):
+        with mock.patch.object(update, "download", return_value=b"cut"), mock.patch.object(update, "STAGING", self.dir / "staging"):
+            with self.assertRaises(ValueError):
+                update.prepare("2.0", "sha256:0")
+            self.assertFalse(update.STAGING.exists())
+
+    def test_program_is_replaced_and_other_files_stay(self):
+        update.swap(self.source, self.exe)
+        self.assertEqual(self.app(), ("new", ["Renamed.exe", "_internal", os.path.join("_internal", "new"), "mine.txt"]))
+
+    def test_old_version_comes_back_at_any_failure(self):
+        before, real = self.app(), update.move
+        for fails_at in 1, 2, 3, 4:
+            calls = []
+
+            def move(path, to):
+                calls.append(path)
+                if len(calls) == fails_at:
+                    raise PermissionError
+                real(path, to)
+            with mock.patch.object(update, "move", side_effect=move), self.assertRaises(PermissionError):
+                update.swap(self.source, self.exe)
+            self.assertEqual(self.app(), before, fails_at)
+
+    def test_failed_download_offers_the_button_again(self):
+        a = h.App.__new__(h.App)  # no window
+        a.new_version, a.root, a.run = ("2.0", "d"), mock.Mock(), lambda work: work()()
+        with mock.patch.object(update, "prepare", side_effect=OSError), mock.patch.object(h.logging, "exception"):
+            a.start_update()
+        self.assertEqual(a.new_version, ("2.0", "d"))
+        a.root.after.assert_not_called()
 
 
 class SetupTest(unittest.TestCase):
