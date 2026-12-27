@@ -1,7 +1,3 @@
 __pycache__/
-# Propres à chaque PC
-reglages.json
-reglages.bak
-cache.json
-cache.bak
-*.tmp
+# Specific to each PC
+local/
