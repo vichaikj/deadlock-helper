@@ -1,16 +1,22 @@
-"""Builds purchase-mod.vpk, the small interface mod that writes your items, the damage you take
+"""Builds and installs the small interface mod that writes the teams, your items, the damage you take
 and your Street Brawl choices to console.log.
 
-It is built from your Deadlock installation, without modifying any game file.
+It is built from your Deadlock installation and put in its own folder. The only game file changed is gameinfo.gi,
+which lists the folders the game loads.
 """
-import os
+import re
 import struct
 import zlib
+from functools import lru_cache
 from pathlib import Path
 
-from data import HERE, LOCAL
+from data import HERE
 
-OUT = LOCAL / "purchase-mod.vpk"
+FOLDER = "deadlock_helper"  # in game/citadel
+MARK = b"// Deadlock Helper"  # ends each line added to gameinfo.gi
+
+NOT_INSTALLED, TURNED_OFF, OUT_OF_DATE = "Not installed", "Turned off", "Out of date"
+INSTALLED = "Installed (loaded when Deadlock starts)"
 LAYOUT = "panorama/layout/citadel_mods_purchased_panel.vxml_c"
 SCRIPT = "panorama/scripts/deadlock_helper_purchases.vts_c"
 TEMPLATE = "panorama/scripts/async.vts_c"  # game script whose wrapper is reused
@@ -79,6 +85,15 @@ class Vpk:
             return preload + f.read(length)
 
 
+def replace_file(path, content):
+    tmp = Path(path).with_suffix(".tmp")
+    try:
+        tmp.write_bytes(content)
+        tmp.replace(path)  # refused by Windows while the game uses the file
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def write_vpk(path, files):
     tree, data = b"", b""
     for name, content in files.items():
@@ -89,9 +104,7 @@ def write_vpk(path, files):
         tree += b"\0\0"  # end of names, end of folders
         data += content
     tree += b"\0"
-    tmp = Path(path).with_suffix(".tmp")
-    tmp.write_bytes(struct.pack("<7I", 0x55AA1234, 2, len(tree), len(data), 0, 0, 0) + tree + data)
-    tmp.replace(path)
+    replace_file(path, struct.pack("<7I", 0x55AA1234, 2, len(tree), len(data), 0, 0, 0) + tree + data)
 
 
 def blocks(resource):
@@ -119,15 +132,11 @@ def layout_ok(pak):
     return bool(entry) and entry[0] == LAYOUT_CRC
 
 
-def outdated(game):
-    """True if the mod exists here but the game has changed the layout it replaces."""
-    try:
-        return OUT.exists() and not layout_ok(Vpk(Path(game) / "pak01_dir.vpk"))
-    except (OSError, ValueError, struct.error):
-        return False  # unreadable, for example while the game updates: checked again on next launch
+def mod_path(game):
+    return Path(game) / FOLDER / "pak01_dir.vpk"
 
 
-def build(game, out=OUT):
+def build(game, out):
     pak = Vpk(Path(game) / "pak01_dir.vpk")
     if not layout_ok(pak) or TEMPLATE not in pak.files:
         raise ValueError("Deadlock changed its interface: the purchase detection mod must be updated.")
@@ -142,50 +151,75 @@ def build(game, out=OUT):
     version, parts = blocks(pak.read(TEMPLATE))
     script = resource(version, [(kind, js if kind == b"DATA" else content) for kind, content in parts])
     write_vpk(out, {LAYOUT: layout, SCRIPT: script})
-    return out
 
 
-def installed(game):
-    """Copies of this mod in the game and in Deadlock Mod Manager, which renames them: recognised by their content."""
-    manager = Path(os.environ["LOCALAPPDATA"]) / "dev.stormix.deadlock-mod-manager/mods"
-    addons = Path(game) / "addons"
-    found = []
-    for path in (*addons.glob("*.vpk"), *addons.glob("*/*.vpk"), *manager.glob("*/files/*.vpk")):
-        try:
-            if SCRIPT in Vpk(path).files:
-                found.append(path)
-        except (OSError, ValueError, struct.error):
-            pass  # another mod, or one part of a large archive
-    return found
+def without_mod(info):
+    return b"".join(line for line in info.splitlines(keepends=True) if MARK not in line)
 
 
-def update(game):
-    """Rebuilds the mod and replaces its installed copies. False if it was never added in Deadlock Mod Manager."""
-    copies = installed(game)
-    if copies:
-        content = build(game).read_bytes()
-    for path in copies:
-        if path.read_bytes() != content:
-            tmp = path.with_suffix(".tmp")
-            try:
-                tmp.write_bytes(content)
-                tmp.replace(path)  # refused by Windows while the game uses the file
-            finally:
-                tmp.unlink(missing_ok=True)
-    return bool(copies)
+def with_mod(info):
+    """gameinfo.gi with our folder loaded first, so before the game's own files and other mods."""
+    info = without_mod(info)
+    paths = re.search(rb'^[ \t]*"?SearchPaths"?\s*\{([^{}]*)\}', info, re.M)
+    first = paths and re.search(rb'^([ \t]*)"?Game"?[ \t]+"?citadel\b', paths[1], re.M)
+    if not first:
+        raise ValueError("The mod was not installed: gameinfo.gi has changed.")
+    lines = [b"Game citadel/" + FOLDER.encode()]
+    # Without these two, the game would take the first "Game" folder, now ours, as the one where it writes console.log.
+    lines += [key + b" citadel" for key in (b"Mod", b"Write") if not re.search(rb'^[ \t]*"?' + key + rb'"?[ \t]', paths[1], re.M)]
+    end = b"\r\n" if b"\r\n" in info else b"\n"
+    at = paths.start(1) + first.start()
+    return info[:at] + b"".join(first[1] + line + b" " + MARK + end for line in lines) + info[at:]
 
 
-if __name__ == "__main__":  # for development: updates the installed mod after a change to purchase_mod.js
+def install(game):
+    path, out = Path(game) / "gameinfo.gi", mod_path(game)
+    info = path.read_bytes()
+    new = with_mod(info)
+    out.parent.mkdir(exist_ok=True)
+    build(game, out)  # before gameinfo.gi, which must never name a missing mod
+    if new != info:
+        replace_file(path, new)
+
+
+def remove(game):
+    path, out = Path(game) / "gameinfo.gi", mod_path(game)
+    out.unlink(missing_ok=True)  # first: refused while the game uses it, and then nothing must change
+    if out.parent.exists():
+        out.parent.rmdir()
+    info = path.read_bytes()
+    new = without_mod(info)
+    if new != info:
+        replace_file(path, new)
+
+
+@lru_cache(maxsize=1)
+def layout_ok_in(path, modified):  # modified: reads this large file again only once the game has changed it
+    return layout_ok(Vpk(path))
+
+
+def status(game):
+    """What the files say, or None if they cannot be read, for example while the game updates."""
+    pak = Path(game) / "pak01_dir.vpk"
+    try:
+        if not mod_path(game).exists():
+            return NOT_INSTALLED
+        if not layout_ok_in(pak, pak.stat().st_mtime_ns):
+            return OUT_OF_DATE
+        return INSTALLED if MARK in (Path(game) / "gameinfo.gi").read_bytes() else TURNED_OFF
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+if __name__ == "__main__":  # for development: reinstalls the mod after a change to purchase_mod.js
     from live import find_log
     log = find_log()
     if not log:
         raise SystemExit("Deadlock was not found on this PC.")
     try:
-        found = update(log.parent)
+        install(log.parent)
     except PermissionError:
-        raise SystemExit("Not updated: close Deadlock, then run this again.")
+        raise SystemExit("Not installed: close Deadlock, then run this again.")
     except (OSError, ValueError) as e:
-        raise SystemExit(f"Not updated: {e}")
-    if not found:
-        raise SystemExit("The mod is not installed: add it once with 'Add Local Mod' in Deadlock Mod Manager.")
-    print("Mod up to date in the game and in Deadlock Mod Manager.")
+        raise SystemExit(f"Not installed: {e}")
+    print("Mod installed.")

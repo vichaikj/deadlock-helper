@@ -1,3 +1,6 @@
 __pycache__/
 # Specific to each PC
 local/
+# Made by Build Zip.bat
+build/
+dist/

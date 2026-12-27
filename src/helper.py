@@ -1,4 +1,4 @@
-"""Deadlock Helper: follows a build and suggests defensive items in an always-on-top window.
+"""Deadlock Helper: follows a build and suggests items in an always-on-top window, and what to do on the map in another.
 
 Only reads console.log and the last builds used (both written by the game), and the public deadlock-api.com API.
 Keeps item images in local/images, and your matches, without player names, in local/matches.
@@ -6,7 +6,6 @@ Does not read game memory and sends no key presses.
 """
 import ctypes
 import logging
-import os
 import queue
 import re
 import threading
@@ -16,9 +15,11 @@ from ctypes import wintypes
 from logging.handlers import RotatingFileHandler
 
 import purchase_mod
-from advice import advise, covered, is_late, main_items, rank_draft, remaining_cost, stage, survive
-from data import HERE, IMAGES, LOCAL, load_assets, load_build, load_images, load_matchups, read_json, write_json
-from live import LiveLog, Purchases, Recorder, find_log, last_used_builds
+from advice import (advise, answered, covered, is_late, lane_tips, main_items, next_move, rank_draft, remaining_cost, stage, survive,
+                    to_sell)
+from data import (HERE, IMAGES, LANE_MINUTES, LOCAL, load_assets, load_build, load_images, load_lane, load_matchups, read_json,
+                  write_json)
+from live import LiveLog, Purchases, Recorder, find_log, game_language, last_used_builds, recognized
 
 SETTINGS = LOCAL / "settings.json"
 MATCHES = LOCAL / "matches"
@@ -185,6 +186,7 @@ class App:
         self.key_code = s.get("key_code", KEYS.get(self.key))
         self.items, self.heroes = {}, {}
         self.matchups, self.asked = {}, set()  # (hero, or None for all heroes; Street Brawl?) -> data.matchups()
+        self.lanes = {}  # (hero, enemy on the same lane, or None for any lane) -> data.load_lane()
         self.icons, self.images_ready = {}, False
         self.show_options = self.folded = False
         self.status, self.drawn, self.dialog = "Loading…", None, None
@@ -192,22 +194,35 @@ class App:
         self.game_build, self.next_check = None, 0  # (hero, ID) last seen in the game's file
         self.jobs = queue.Queue()
         self.log = LiveLog(find_log())
-        self.purchases, self.bag, self.mod_outdated = Purchases(), None, False
+        self.purchases, self.bag = Purchases(), None
         self.recorder = Recorder(MATCHES)
 
         self.root = root = tk.Tk()
+        self.mod_status = tk.StringVar(root, "Not checked yet" if self.log.path else "Deadlock not found")
         root.title("Deadlock Helper")
         root.report_callback_exception = lambda *error: logging.error("Error in the window", exc_info=error)
         self.px = root.winfo_fpixels("1i") / 96
         root.overrideredirect(True)
         root.attributes("-topmost", True, "-alpha", 0.97)
         root.configure(bg=BG)
-        x, y = s.get("pos", [40, 160])
-        if not ctypes.windll.user32.MonitorFromPoint(wintypes.POINT(x + 50, y + 20), 0):
-            x, y = 40, 160  # its screen is no longer there
-        root.geometry(f"+{x}+{y}")
+        x, y = self.place(root, s.get("pos", [40, 160]), [40, 160])
         self.frame = tk.Frame(root, bg=BG, padx=10, pady=8)
         self.frame.pack()
+        self.move = tk.Toplevel(root)
+        self.move.overrideredirect(True)
+        self.move.attributes("-topmost", True, "-alpha", 0.97)
+        self.place(self.move, s.get("move_pos", [x, y - int(110 * self.px)]), [40, 40])
+        card = tk.Frame(self.move, bg=CARD, padx=10, pady=6)
+        card.pack()
+        self.move_texts = [tk.Label(card, text=value, fg=color, bg=CARD, justify="left", anchor="w", font=("Segoe UI", size, weight),
+                                    wraplength=int(300 * self.px))
+                           for value, color, size, weight in (("WHAT TO DO NOW", DIM, 8, "normal"), ("", ACCENT, 13, "bold"),
+                                                              ("", FG, 9, "normal"))]
+        for label in self.move_texts:
+            label.pack(fill="x")
+        tk.Frame(card, bg=CARD, width=int(300 * self.px), height=1).pack()
+        for w in (card, *self.move_texts):
+            self.make_handle(w)
         root.update_idletasks()
         self.no_activate()
         self.visible = True
@@ -217,28 +232,39 @@ class App:
         self.tray = Tray(lambda: self.jobs.put(self.flip_visible),
                          lambda: self.jobs.put(lambda: self.root.after(0, self.quit)))
         self.run(self.load_all)
+        self.check_mod()
         self.tick()
+
+    def place(self, window, wanted, fallback):
+        x, y = wanted
+        if not ctypes.windll.user32.MonitorFromPoint(wintypes.POINT(x + 50, y + 20), 0):
+            x, y = fallback  # its screen is no longer there
+        window.geometry(f"+{x}+{y}")
+        return x, y
 
     def no_activate(self):
         """Clicking the overlay does not take the keyboard away from the game."""
         user32 = ctypes.windll.user32
         user32.GetParent.restype = ctypes.c_void_p
-        self.hwnd = hwnd = ctypes.c_void_p(user32.GetParent(self.root.winfo_id()) or self.root.winfo_id())
-        style = user32.GetWindowLongW(hwnd, -20)
-        user32.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x00000080)  # NOACTIVATE | TOOLWINDOW
+        self.hwnds = [ctypes.c_void_p(user32.GetParent(w.winfo_id()) or w.winfo_id()) for w in (self.root, self.move)]
+        for hwnd in self.hwnds:
+            style = user32.GetWindowLongW(hwnd, -20)
+            user32.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x00000080)  # NOACTIVATE | TOOLWINDOW
 
     def let_clicks_through(self, on):
         """While you aim, the mouse goes through the overlay: a click on it would interrupt your aim."""
         user32 = ctypes.windll.user32
-        style = user32.GetWindowLongW(self.hwnd, -20)
-        wanted = style | 0x20 if on else style & ~0x20  # TRANSPARENT; needs LAYERED, which -alpha sets
-        if wanted != style:
-            user32.SetWindowLongW(self.hwnd, -20, wanted)
+        for hwnd in self.hwnds:
+            style = user32.GetWindowLongW(hwnd, -20)
+            wanted = style | 0x20 if on else style & ~0x20  # TRANSPARENT; needs LAYERED, which -alpha sets
+            if wanted != style:
+                user32.SetWindowLongW(hwnd, -20, wanted)
 
     def flip_visible(self):
         self.visible = not self.visible
         # ShowWindow rather than deiconify: showing again must not take the keyboard away from the game.
-        ctypes.windll.user32.ShowWindow(self.hwnd, 4 if self.visible else 0)  # SHOWNOACTIVATE / HIDE
+        for hwnd in self.hwnds:
+            ctypes.windll.user32.ShowWindow(hwnd, 4 if self.visible else 0)  # SHOWNOACTIVATE / HIDE
 
     def set_key(self, name, code):
         self.key, self.key_code = name, code
@@ -275,13 +301,12 @@ class App:
 
     def load_all(self):
         try:
-            items, heroes = load_assets()
+            items, heroes = load_assets(game_language(self.log.path))
         except OSError:
             return lambda: self.later("Network unavailable", self.load_all)
-        mod_outdated = bool(self.log.path) and purchase_mod.outdated(self.log.path.parent)
 
         def apply():
-            self.items, self.heroes, self.mod_outdated = items, heroes, mod_outdated
+            self.items, self.heroes = items, heroes
             self.set_status("" if self.builds else "Loading build…")
             self.run(self.load_icons, items)
             self.run(self.load_builds)
@@ -320,6 +345,15 @@ class App:
             self.matchups[hero, brawl] = found
             if not found:  # try again in a minute
                 self.root.after(60000, self.asked.discard, (hero, brawl))
+        return apply
+
+    def load_lane(self, hero, enemy):
+        found = load_lane(self.items, hero, enemy)
+
+        def apply():
+            self.lanes[hero, enemy] = found
+            if not found:  # try again in a minute
+                self.root.after(60000, self.asked.discard, (hero, "lane", enemy))
         return apply
 
     def load_icons(self, items):
@@ -368,6 +402,7 @@ class App:
                 "owned": sorted(self.owned), "clock": self.clock, "key": self.key,
                 "key_code": self.key_code,
                 "pos": [self.root.winfo_x(), self.root.winfo_y()],
+                "move_pos": [self.move.winfo_x(), self.move.winfo_y()],
             })
         except OSError:  # locked or full disk: the overlay must still run, and quit
             self.set_status("Settings could not be saved.")
@@ -447,23 +482,43 @@ class App:
         self.new_game()
         self.purchases = seen
 
-    def make_mod(self):
+    def mod_status_job(self):
+        status = purchase_mod.status(self.log.path.parent)
+        return lambda: status and self.mod_status.set(status)
+
+    def check_mod(self):
+        """Again every 5 s: a game update or a mod manager may turn the mod off at any time."""
+        if self.log.path:
+            self.run(self.mod_status_job)
+            self.root.after(5000, self.check_mod)
+
+    def change_mod(self, change, done):
+        """change is purchase_mod.install or purchase_mod.remove."""
         if not self.log.path:
-            return self.set_status("Deadlock was not found on this PC.")
-        self.set_status("Creating the mod…")
+            return self.show_mod_result("Deadlock was not found on this PC.", False)
+        self.mod_result.configure(text="")  # so that clicking again visibly does something
 
         def work():
             try:
-                out = purchase_mod.build(self.log.path.parent)
-            except OSError as e:
-                raise ValueError(f"The mod could not be created: {e.strerror or e}.") from e
+                change(self.log.path.parent)
+            except PermissionError:
+                return lambda: self.show_mod_result("Close Deadlock, then try again.", False)
+            except (OSError, ValueError) as e:
+                message = f"The mod could not be changed: {e.strerror or e}." if isinstance(e, OSError) else str(e)
+                return lambda: self.show_mod_result(message, False)
+
+            show_status = self.mod_status_job()
 
             def apply():
-                self.mod_outdated = False
-                self.set_status(f"{out.name} is ready: add it with 'Add Local Mod' in Deadlock Mod Manager.")
-                os.startfile(out.parent)
+                show_status()
+                self.show_mod_result(done, True)
             return apply
         self.run(work)
+
+    def show_mod_result(self, text, ok):
+        self.set_status(text)
+        if self.dialog.winfo_exists():  # Settings may have been closed since the click
+            self.mod_result.configure(text=("✓ " if ok else "✗ ") + text, foreground="#1a7f37" if ok else "#b42318")
 
     def hero(self, live, brawl):
         """Whose statistics to use. Street Brawl needs no build, so there the hero you play comes first."""
@@ -504,28 +559,63 @@ class App:
                 if (hero, brawl) not in self.asked:
                     self.asked.add((hero, brawl))
                     self.run(self.load_matchups, hero, brawl)
+            hero = self.hero(live, brawl)
+            if live and hero and not brawl:
+                for enemy in (None, *(e["hero"] for e in live["enemies"] if e["lane"])):
+                    if (hero, "lane", enemy) not in self.asked:
+                        self.asked.add((hero, "lane", enemy))
+                        self.run(self.load_lane, hero, enemy)
         if live:
             taken = self.log.taken()
             self.recorder.add({**live, "build": self.current, "owned": sorted(self.owned),
                                "brawl": self.log.draft() is not None, "purchases_read": self.bag is not None, "taken": taken if taken[1] else None}, time.monotonic())
+        self.draw_move(live)
         self.draw(live)
 
     # -- drawing
 
+    def draw_move(self, live):
+        if not live:
+            words = "Waiting for a match", "The advice comes once your team is detected."
+        elif self.log.draft() is not None:
+            words = "Street Brawl", "No advice for this mode."
+        else:
+            words = next_move(live)
+        for label, value in zip(self.move_texts[1:], words):
+            if label["text"] != value:
+                label.configure(text=value)
+
+    def setup(self):
+        """What is left to do before the overlay can follow a match, in words."""
+        if not self.log.path:
+            return ["Deadlock was not found on this PC: install it with Steam, then restart the overlay."]
+        steps = []
+        if self.mod_status.get() == purchase_mod.NOT_INSTALLED:
+            steps.append("To detect your matches, close Deadlock and click \"Install the mod\" in Settings. "
+                         "It adds a folder and up to three lines to the game's gameinfo.gi; \"Remove the mod\" undoes it.")
+        if not self.log.path.exists():
+            steps.append("In Steam, right-click Deadlock, open Properties and add -condebug to the launch options, then start the game.")
+        return steps
+
     def draw(self, live):
-        # Only what is shown: a kill must not redraw the window.
-        enemies = ([{"hero": e["hero"], "souls": e["souls"]} for e in live["enemies"]] if live and live["enemies"]
+        # Only what is shown or changes the advice: a death or an assist must not redraw the window.
+        enemies = ([{"hero": e["hero"], "souls": e["souls"], "kills": e["kills"]} for e in live["enemies"]] if live and live["enemies"]
                    else [{"hero": h, "souls": None} for h in self.enemies])
         me = live and live["me"]["hero"]
+        setup = self.setup()
         now = stage(live)
+        minute = live["clock"] // 60 if live and live["clock"] is not None else None
+        rivals = [e["hero"] for e in live["enemies"] if e["lane"]] if minute is not None and minute < LANE_MINUTES else []
+        names = self.log.held() if live and self.bag is not None else set()
+        held = recognized(names, self.items)
         draft = self.log.draft()
         taken = self.log.taken()
         share = f"{taken[0] / taken[1]:.0%} bullet, {1 - taken[0] / taken[1]:.0%} spirit" if taken[1] else ""
-        key = repr((me, draft, bool(live), enemies, now and int(now), self.current, sorted(self.owned), share, taken[1] // 500,
+        key = repr((me, draft, bool(live), enemies, now and int(now), minute, rivals, sorted(held), self.current, sorted(self.owned), share, taken[1] // 500,
                     self.show_options, self.folded, self.status, self.key, self.key_error, len(self.items),
-                    self.bag is None, self.log.unread + self.purchases.unknown, self.mod_outdated,
+                    self.bag is None, self.log.unread + self.purchases.unknown, self.mod_status.get(), setup,
                     self.builds.get(self.current), self.images_ready,
-                    [hero for hero, found in self.matchups.items() if found]))
+                    [hero for hero, found in (*self.matchups.items(), *self.lanes.items()) if found]))
         if key == self.drawn:
             return
         self.drawn = key
@@ -551,15 +641,17 @@ class App:
         button(bar, "Settings", self.open_dialog)
         title = text(bar, "Deadlock Helper", ACCENT, 10, True, side="left")
         for w in (bar, title):
-            w.bind("<ButtonPress-1>", self.grab)
-            w.bind("<B1-Motion>", self.drag)
-            w.bind("<ButtonRelease-1>", lambda e: self.save())
+            self.make_handle(w)
         tk.Frame(f, bg=BG, width=wrap, height=1).pack()
 
         if self.key_error:
             text(f, f"The {self.key} key is already taken: choose another one in Settings.", ACCENT)
-        if self.mod_outdated:
-            text(f, "Deadlock changed its interface: disable the purchase detection mod in Deadlock Mod Manager.", ACCENT)
+        if self.mod_status.get() == purchase_mod.OUT_OF_DATE:
+            text(f, "Deadlock changed its interface: click \"Remove the mod\" in Settings.", ACCENT)
+        elif self.mod_status.get() == purchase_mod.TURNED_OFF:
+            text(f, "The mod was turned off (by a game update or a mod manager): click \"Install the mod\" in Settings.", ACCENT)
+        for step in setup:
+            text(f, step, ACCENT)
         if self.status:
             text(f, self.status, DIM)
         if draft is not None and self.items:
@@ -572,7 +664,9 @@ class App:
                  self.matchups.get((build["hero"], False)), self.matchups.get((None, False)), now)
         gun, tips = advise(*known, self.shown)
         self.shown = tips[0][0] if tips else None
-        late = advise(*known, t4=True)[1] if is_late(build, self.owned, self.items, now) else []
+        # As if the first item was bought: its threat needs no second answer.
+        later = (build, enemies, self.owned | {i for i, _ in tips[:1]}, *known[3:])
+        late = advise(*later, t4=True)[1] if is_late(build, self.owned, self.items, now) else []
         late = [t for t in late if t[0] != self.shown]
         then = [t for t in tips[1:] if t[0] not in dict(late)]
         card = tk.Frame(f, bg=CARD, padx=8, pady=6)
@@ -602,6 +696,16 @@ class App:
                      ).configure(image=self.icon(item_id, 28), compound="left")
                 text(card, why, DIM, 8)
 
+        usual = self.lanes.get((build["hero"], None)) or {}
+        against = {e: self.lanes.get((build["hero"], e)) for e in rivals}
+        lane = [t for t in lane_tips(build, rivals, self.owned, self.items, self.heroes, usual, against) if t[0] != self.shown]
+        if lane:
+            card = tk.Frame(f, bg=CARD, padx=8, pady=6)
+            card.pack(fill="x", pady=(6, 0))
+            text(card, "IF YOUR LANE IS HARD", DIM, 8)
+            rows(card, lane)
+        if minute is not None and (old := to_sell(build, held, self.items, usual, minute)):
+            text(f, "You can sell: " + ", ".join(self.items[i]["name"] for i in old) + " (not in your build)", ACCENT, pady=(6, 0))
         if late:
             card = tk.Frame(f, bg=CARD, padx=8, pady=6)
             card.pack(fill="x", pady=(6, 0))
@@ -614,7 +718,7 @@ class App:
         card.pack(fill="x", pady=(6, 0))
         text(card, "THEN", DIM, 8)
         if gun is None:
-            text(card, "Choose the enemies in Settings, or start a match with the Live mod.")
+            text(card, "Start a match with the mod installed, or choose the enemies in Settings.")
         else:
             ranked = sorted((e for e in enemies if e["hero"] in self.heroes), key=lambda e: -(e["souls"] or 0))
             text(card, " · ".join(self.heroes[e["hero"]]["name"] + (f" {e['souls'] / 1000:.1f}k" if e["souls"] else "")
@@ -623,6 +727,8 @@ class App:
             urgent, verdict = survive(*known)
             if verdict and not urgent:  # when urgent, it is already said under the item
                 text(card, verdict)
+            for threat in answered(enemies, self.owned, self.items, self.heroes, self.matchups.get((None, False))):
+                text(card, threat)
             text(card, f"Enemy team: about {gun:.0%} bullet, {1 - gun:.0%} spirit (estimate)", DIM)
             if not (self.matchups.get((build["hero"], False)) and self.matchups.get((None, False))):
                 text(card, "Match statistics incomplete (loading or offline): partial advice.", DIM)
@@ -692,11 +798,18 @@ class App:
     def fold(self):
         self.folded = not self.folded
 
+    def make_handle(self, widget):
+        """Its window can be moved by dragging it."""
+        widget.bind("<ButtonPress-1>", self.grab)
+        widget.bind("<B1-Motion>", self.drag)
+        widget.bind("<ButtonRelease-1>", lambda e: self.save())
+
     def grab(self, e):
-        self.origin = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
+        window = e.widget.winfo_toplevel()
+        self.origin = e.x_root - window.winfo_x(), e.y_root - window.winfo_y()
 
     def drag(self, e):
-        self.root.geometry(f"+{e.x_root - self.origin[0]}+{e.y_root - self.origin[1]}")
+        e.widget.winfo_toplevel().geometry(f"+{e.x_root - self.origin[0]}+{e.y_root - self.origin[1]}")
 
     def quit(self):
         self.save()
@@ -768,8 +881,14 @@ class App:
         keys.bind("<FocusOut>", stop)
         keys.grid(row=8, column=1, sticky="ew", padx=(6, 0), pady=(8, 0))
 
-        ttk.Label(d, text="Purchase detection (mod to add once)").grid(row=9, column=0, sticky="w", pady=(8, 0))
-        ttk.Button(d, text="Create the mod", command=self.make_mod).grid(row=9, column=1, sticky="ew", padx=(6, 0), pady=(8, 0))
+        ttk.Label(d, text="Match and purchase detection (close Deadlock first)").grid(row=9, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(d, textvariable=self.mod_status).grid(row=10, column=0, sticky="w")
+        for row, label, change, done in ((9, "Install the mod", purchase_mod.install, "Mod installed. Restart Deadlock if it is open."),
+                                         (10, "Remove the mod", purchase_mod.remove, "Mod removed.")):
+            ttk.Button(d, text=label, command=lambda change=change, done=done: self.change_mod(change, done)
+                       ).grid(row=row, column=1, sticky="ew", padx=(6, 0), pady=(8 if row == 9 else 2, 0))
+        self.mod_result = ttk.Label(d, font=("Segoe UI", 10, "bold"))
+        self.mod_result.grid(row=11, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
 
 def first_instance(name="DeadlockHelper"):

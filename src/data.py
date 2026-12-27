@@ -1,18 +1,23 @@
 """Items, heroes, builds and purchase statistics: the public deadlock-api.com API and its copies on disk."""
 import json
+import os
+import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError
 
 HERE = Path(__file__).resolve().parent
-LOCAL = HERE.parent / "local"  # specific to each PC, ignored by Git
+# Specific to each PC, ignored by Git. The packaged app keeps it elsewhere, as each new version comes in a new folder.
+LOCAL = Path(os.environ["LOCALAPPDATA"]) / "DeadlockHelper" if getattr(sys, "frozen", False) else HERE.parent / "local"
 LOCAL.mkdir(exist_ok=True)
 CACHE = LOCAL / "cache.json"
 COUNTERS = LOCAL / "counters"
 IMAGES = LOCAL / "images"
 API = "https://api.deadlock-api.com/v1/"
+LANE_MINUTES = 10  # how long the lane decides what to buy
 
 
 def download(url, timeout=30):
@@ -63,12 +68,25 @@ def gun_share(popular, items):
     return min(0.85, max(0.15, spent["weapon"] / total)) if total else 0.5
 
 
-def parse_assets(raw_items, raw_heroes):
+def plain(name):
+    """A name as compared: the game and the API do not use the same capitals and spaces."""
+    return " ".join((name or "").lower().split())
+
+
+def by_name(things):
+    """{plain name: ID} of heroes or shop items, in English and in the game's language, which wins if they collide."""
+    return {plain(v[key]): i for key in ("en", "name") for i, v in things.items() if v.get(key) and v.get("shop", True)}
+
+
+def parse_assets(raw_items, raw_heroes, names=None):
+    """names: {ID: name in the game's language}, to show and to recognize. The advice rules use the English one, "en"."""
+    names = names or {}
     upgrades = [i for i in raw_items if i.get("type") == "upgrade"]
     by_class = {i["class_name"]: i["id"] for i in upgrades}
     items = {
         i["id"]: {
-            "name": i["name"],
+            "name": names.get(i["id"]) or i["name"],
+            "en": i["name"],
             "cost": i.get("cost") or 0,
             "slot": i.get("item_slot_type"),
             "shop": bool(i.get("shopable")),
@@ -78,16 +96,28 @@ def parse_assets(raw_items, raw_heroes):
         for i in upgrades
     }
     heroes = {
-        h["id"]: {"name": h["name"], "class": h.get("class_name"), "gun": gun_share(h.get("popular_items"), items)}
+        h["id"]: {"name": names.get(h["id"]) or h["name"], "en": h["name"], "class": h.get("class_name"), "gun": gun_share(h.get("popular_items"), items)}
         for h in raw_heroes
         if h.get("player_selectable") and not h.get("disabled")
     }
     return items, heroes
 
 
-def load_assets():
+def load_names(language):
+    """{ID: name} of items and heroes in a Steam language, empty for English or a language the API does not know."""
+    if language == "english":
+        return {}
     try:
-        items, heroes = parse_assets(fetch("assets/items"), fetch("assets/heroes"))
+        return {v["id"]: v["name"] for kind in ("items", "heroes") for v in fetch(f"assets/{kind}?language={language}")}
+    except HTTPError as e:
+        if e.code != 400:
+            raise
+        return {}
+
+
+def load_assets(language="english"):
+    try:
+        items, heroes = parse_assets(fetch("assets/items"), fetch("assets/heroes"), load_names(language))
         write_json(CACHE, {"items": items, "heroes": heroes})
         return items, heroes
     except OSError:
@@ -125,21 +155,13 @@ def matchups(rows, items):
     return out
 
 
-def load_matchups(items, hero=None, brawl=False):
-    """Matchups of a hero's buyers, or of everyone, over the last 30 days of normal or Street Brawl matches.
-
-    Reused from disk for one day: the API takes about 20 s, and sometimes gives up. An old copy is then better than none.
-    """
-    path = COUNTERS / f"{hero or 'all'}{'-brawl' if brawl else ''}.json"
-    # JSON turns integer keys into text
-    saved = {int(i): {**v, "vs": {int(e): tuple(x) for e, x in v["vs"].items()}}
-             for i, v in read_json(path, {}).items()}
+def daily(path, get):
+    """What get() returns, reused from disk for one day. If it fails, an old copy is better than none."""
+    saved = read_json(path, {})
     if saved and time.time() - path.stat().st_mtime < 86400:
         return saved
     try:
-        url = API + "analytics/item-stats?bucket=enemy_hero" + (f"&hero_ids={int(hero)}" if hero else "")
-        url += "&game_mode=street_brawl" if brawl else ""
-        found = matchups(json.loads(download(url, 90)), items)
+        found = get()
     except (OSError, ValueError):
         return saved
     if found:
@@ -149,6 +171,65 @@ def load_matchups(items, hero=None, brawl=False):
         except OSError:
             pass  # locked or full disk: still usable for this session
     return found or saved
+
+
+def item_values(rows):
+    """{item: points of win probability it adds}, compared with the other items bought in the same situation.
+
+    Unlike plain wins, this is not lowered by items being bought when losing. Only the certain part is kept: the end of
+    the interval closest to 0, or 0 when it may be either.
+    """
+    try:
+        return {r["item_id"]: round(max(r["wpa_low"], 0) + min(r["wpa_high"], 0), 3) for r in rows}
+    except (KeyError, TypeError) as e:
+        raise ValueError("The API changed this experimental statistic.") from e
+
+
+def load_matchups(items, hero=None, brawl=False):
+    """Matchups of a hero's buyers, or of everyone, over the last 30 days of normal or Street Brawl matches.
+
+    A hero's items also get their "wpa", see item_values(), which only exists for normal matches. The API takes about 20 s
+    for each, and sometimes gives up.
+    """
+    name = f"{hero or 'all'}{'-brawl' if brawl else ''}"
+    query = (f"&hero_ids={int(hero)}" if hero else "") + ("&game_mode=street_brawl" if brawl else "")
+
+    def rows(path):
+        return json.loads(download(API + "analytics/" + path + query, 90))
+    with ThreadPoolExecutor(2) as pool:
+        values = hero and not brawl and pool.submit(
+            daily, COUNTERS / f"{name}-wpa.json", lambda: item_values(rows("item-wpa-stats?bucket=hero")))
+        found = daily(COUNTERS / f"{name}.json", lambda: matchups(rows("item-stats?bucket=enemy_hero"), items))
+    # JSON turns integer keys into text
+    found = {int(i): {**v, "vs": {int(e): tuple(x) for e, x in v["vs"].items()}} for i, v in found.items()}
+    for i, value in (values.result() if values else {}).items():
+        if int(i) in found:
+            found[int(i)]["wpa"] = value
+    return found
+
+
+def lane_stats(rows, items):
+    """{item: {"buys", "share": of all purchases, "win": points above the average item, "sell": (share sold, usual minute)}}.
+
+    The API counts an item absorbed by its upgrade as sold, so "sell" is None for an item that has upgrades.
+    """
+    rows = [r for r in rows if items.get(r["item_id"], {}).get("shop") and r["matches"]]
+    upgraded = {p for v in items.values() if v["shop"] for p in v["parts"]}
+    buys, wins = sum(r["matches"] for r in rows), sum(r["wins"] for r in rows)
+    return {r["item_id"]: {
+        "buys": r["matches"], "share": r["matches"] / buys, "win": round(100 * (r["wins"] / r["matches"] - wins / buys), 3),
+        "sell": (round(r["sold"] / r["matches"], 3), round(r["avg_sell_time_s"] / 60, 1))
+        if r.get("sold") and r["item_id"] not in upgraded else None} for r in rows}
+
+
+def load_lane(items, hero, enemy=None):
+    """lane_stats() of what a hero buys in the first LANE_MINUTES, on any lane or against an enemy on the same lane."""
+    query = f"analytics/item-stats?hero_ids={int(hero)}&max_bought_at_s={LANE_MINUTES * 60}"
+    if enemy:
+        query += f"&enemy_hero_ids={int(enemy)}&same_lane_filter=true"
+    found = daily(COUNTERS / f"{hero}-lane{f'-{enemy}' if enemy else ''}.json",
+                  lambda: lane_stats(json.loads(download(API + query, 90)), items))
+    return {int(i): v for i, v in found.items()}  # JSON turns integer keys into text
 
 
 def load_images(items):
