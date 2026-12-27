@@ -1,4 +1,6 @@
-**Tu as déjà la version 1.2 ou plus récente ?** Clique sur le bouton « Update to… » de l'overlay, rien à télécharger ici. Si le téléchargement échoue depuis la 1.2, relance l'application et réessaie : la 1.2.1 corrige ce problème.
+**Tu as déjà la version 1.2 ou plus récente ?** Clique sur le bouton « Update to… » de l'overlay, rien à télécharger ici. Si le téléchargement échoue depuis la 1.2, relance l'application et réessaie : ce problème est corrigé depuis la 1.2.1.
+
+**Nouveau dans la 1.2.2 :** le bouton **Install the mod** fonctionne de nouveau. Depuis la 1.1, il affichait « Unexpected error (UnboundLocalError) ».
 
 **Première installation, ou version 1.0 ou 1.1** (Windows, pas besoin de Python) :
 
