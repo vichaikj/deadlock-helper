@@ -9,6 +9,7 @@ import unittest
 from http.client import IncompleteRead
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 import advice
 import data
@@ -16,6 +17,7 @@ import game_builds as g
 import helper as h
 import live
 import purchase_mod as m
+import threats
 
 ITEMS = {
     1: {"name": "Headshot Booster", "cost": 800, "slot": "weapon", "shop": True, "parts": []},
@@ -37,7 +39,7 @@ def player(hid, souls="2.0<span class=\"demote\">k</span>", me=False):
 
 def line(side, players, clock="6:25", v=2):
     msg = json.dumps({"v": v, "side": side, "clock": clock, "players": players})
-    return f"10/28 12:10:02 [PanoramaScript] [DMM-LIVE] {msg}\n"
+    return f"10/28 12:10:02 [PanoramaScript] [DLH-TEAMS] {msg}\n"
 
 
 class LogTest(unittest.TestCase):
@@ -57,6 +59,10 @@ class LogTest(unittest.TestCase):
         self.log.poll(0)
         self.assertIsNone(self.log.state(0))
 
+    def test_the_live_mod_of_the_mod_manager_is_ignored(self):
+        self.add(line("friendly", [player(14, me=True)]).replace("DLH-TEAMS", "DMM-LIVE"))
+        self.assertIsNone(self.log.state(1))
+
     def heroes(self, now=1, heroes=None):
         s = self.log.state(now, heroes)
         return s["me"]["hero"], [p["hero"] for p in s["allies"]], [p["hero"] for p in s["enemies"]]
@@ -75,9 +81,18 @@ class LogTest(unittest.TestCase):
         full = {**player(10), "n": "Secret", "k": 2, "d": 0, "a": 11, "dead": True}
         self.add(line("friendly", [player(14, me=True, souls=None)]) + line("enemy", [full]))
         state = self.log.state(1)
-        self.assertEqual(state["enemies"], [{"hero": 10, "souls": 2000, "kills": 2, "deaths": 0, "assists": 11, "dead": True}])
-        self.assertEqual(state["me"], {"hero": 14, "souls": None, "kills": None, "deaths": None, "assists": None, "dead": None})
+        self.assertEqual(state["enemies"], [{"hero": 10, "souls": 2000, "kills": 2, "deaths": 0, "assists": 11, "dead": True,
+                                             "lane": False}])
+        self.assertEqual(state["me"], {"hero": 14, "souls": None, "kills": None, "deaths": None, "assists": None, "dead": None,
+                                       "lane": False})
         self.assertNotIn("Secret", repr(state))
+
+    def test_enemies_on_your_lane(self):
+        self.add(line("friendly", [{**player(14, me=True), "lane": 4}])
+                 + line("enemy", [{**player(10), "lane": 4}, {**player(11), "lane": 1}, {**player(12), "near": True}, player(13)]))
+        self.assertEqual([p["lane"] for p in self.log.state(1)["enemies"]], [True, False, True, False])
+        self.add(line("friendly", [player(14, me=True)]))  # your lane unknown: not the same as an unknown one
+        self.assertEqual([p["lane"] for p in self.log.state(1)["enemies"]], [False, False, True, False])
 
     def test_goes_stale(self):
         self.add(line("friendly", [player(14, me=True)]))
@@ -98,7 +113,7 @@ class LogTest(unittest.TestCase):
         self.assertEqual(self.log.state(0)["me"]["hero"], 14)
 
     def test_bad_lines_are_skipped(self):
-        self.add(line("friendly", [player(14, me=True)], v=1) + "x [DMM-LIVE] {oops\n" + "x [DMM-LIVE] []\n")
+        self.add(line("friendly", [player(14, me=True)], v=1) + "x [DLH-TEAMS] {oops\n" + "x [DLH-TEAMS] []\n")
         self.assertIsNone(self.log.state(0))
 
     def test_new_match_forgets_old_teams(self):
@@ -107,7 +122,9 @@ class LogTest(unittest.TestCase):
         self.assertEqual(self.log.state(0)["enemies"], [])
 
     def test_souls(self):
-        for text, want in (("741", 741), ("2.0k", 2000), ("12,5k", 12500), ("1,234", 1234), (None, None), ("?", None)):
+        for text, want in (("741", 741), ("2.0k", 2000), ("12,5k", 12500), ("1,234", 1234),
+                           ("12,5\xa0<span class=\"demote\">k</span>", 12500), ("12.5<span class=\"demote\"> Tsd.</span>", 12500),
+                           ("12 <span class=\"demote\">т.</span>", 12000), ("3,1 mil", 3100), (None, None), ("?", None)):
             self.assertEqual(live.parse_souls(text), want, text)
 
 
@@ -120,6 +137,16 @@ class LogTest(unittest.TestCase):
         self.assertEqual((self.log.bag(3), self.log.unread), (set(), 0))
         self.assertIsNone(self.log.bag(63))
 
+    def test_a_silent_panel_is_not_a_new_match(self):
+        """Dead for 89 s in a real match: only the empty panel had spoken in the last minute."""
+        say = lambda panel, slots, names, now: self.add("x [DLH-ITEMS] " + json.dumps({"v": 2, "panel": panel, "slots": slots, "names": names}) + "\n", now)
+        say("A", 1, ["a"], 0)
+        say("B", 0, [], 10)
+        self.assertEqual(self.log.bag(59), {"a"})
+        self.assertIsNone(self.log.bag(65))
+        say("A", 0, [], 66)  # really empty
+        self.assertEqual(self.log.bag(67), set())
+
     def test_items_left_from_the_previous_match_are_ignored(self):
         say = lambda slots, *names: self.add("x [DLH-ITEMS] " + json.dumps({"v": 2, "panel": "A", "slots": slots, "names": names}) + "\n")
         say(2, "a", "b")
@@ -128,6 +155,7 @@ class LogTest(unittest.TestCase):
         self.assertEqual((self.log.bag(1), self.log.unread), (None, 1))
         say(2, "a", "b", "c")
         self.assertEqual((self.log.bag(1), self.log.unread), ({"c"}, 1))
+        self.assertEqual(self.log.held(), {"c"})
         self.log = live.LiveLog(self.path)  # overlay restarted during the match
         self.assertIsNone(self.log.bag(1))
         say(1, "a", "c")  # the shop updated "b"
@@ -241,6 +269,24 @@ class LogTest(unittest.TestCase):
         self.add(say(brawl=False), 3)
         self.assertIsNone(self.log.draft(3))
 
+    def test_mid_boss_and_rift(self):
+        say = lambda **more: "x [DLH-MAP] " + json.dumps({"v": 1, **more}) + "\n"
+        field = lambda now: [self.log.state(now)[k] for k in ("boss", "rift")]
+        team = line("friendly", [player(14, me=True)])
+        self.add(team)
+        self.assertEqual(field(0), [False, None])  # an older mod says nothing
+        self.add(say(boss=True, rift="soon") + "[DLH-MAP] {oops\n[DLH-MAP] []\n", 1)
+        self.assertEqual(field(1), [True, "soon"])
+        self.add(team, 62)
+        self.assertEqual(field(62), [False, None])  # too old
+
+    def test_minute_of_the_last_rift(self):
+        def seen(clock, rift):
+            self.add(line("friendly", [player(14, me=True)], clock) + f'[DLH-MAP] {{"v": 1, "rift": {json.dumps(rift)}}}\n')
+            return self.log.state(0)["rift_seen"]
+        steps = ("10:00", None), ("11:00", "soon"), ("11:30", "open"), ("13:00", None), ("18:00", "soon"), ("0:05", None)
+        self.assertEqual([seen(*step) for step in steps], [None, 11, 11, 11, 18, None])
+
 
 class RecorderTest(unittest.TestCase):
     def setUp(self):
@@ -314,30 +360,80 @@ class ModTest(unittest.TestCase):
             pak = m.Vpk(Path(d) / "t.vpk")
             self.assertEqual({n: pak.read(n) for n in pak.files}, files)
 
-    def test_update_replaces_only_the_installed_copies_of_this_mod(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, LOCALAPPDATA=d):
-            game, new = Path(d) / "citadel", Path(d) / "new.vpk"
-            addons, stored = game / "addons", Path(d) / "dev.stormix.deadlock-mod-manager/mods/local-1/files"
-            for folder in (addons / "profile", stored):
-                folder.mkdir(parents=True)
-            m.write_vpk(new, {m.SCRIPT: b"new"})
-            with mock.patch.object(m, "build", return_value=new) as build:
-                m.write_vpk(addons / "pak01_dir.vpk", {"a/other.vjs_c": b"1"})
-                (addons / "pak01_000.vpk").write_bytes(b"part")
-                others = {p: p.read_bytes() for p in addons.glob("*.vpk")}
-                self.assertFalse(m.update(game))
-                build.assert_not_called()
+    PLAIN = (b'"GameInfo"\r\n{\r\n\tFileSystem\r\n\t{\r\n\t\t// Search paths are relative\r\n\t\tSearchPaths\r\n\t\t{\r\n'
+             b'\t\t\t// (e.g. citadel_vo_*LANGUAGE*)\r\n\t\t\tGame_UILanguage\t\tcitadel_*LANGUAGE*\r\n\r\n'
+             b'\t\t\tGame\t\t\t\tcitadel\r\n\t\t\tGame\t\t\t\tcore\r\n\t\t}\r\n\t}\r\n}\r\n\xff')
+    MANAGER = (b"// Deadlock Mod Manager - Start\n\t\tSearchPaths\n        {  \n            Game_LowViolence    citadel_lv\n"
+               b"            Game                citadel/addons\n            Mod                 citadel\n"
+               b"            Write               citadel          \n            Game                citadel\n        }\n")
 
-                copies = [addons / "pak02_dir.vpk", addons / "local-1_purchase-mod.vpk",
-                          addons / "profile/pak01_dir.vpk", stored / "purchase-mod.vpk"]
-                for path in copies:
-                    m.write_vpk(path, {m.SCRIPT: b"old"})
-                with open(copies[0], "rb"), self.assertRaises(PermissionError):  # the game is running
-                    m.update(game)
-                self.assertEqual(list(addons.glob("*.tmp")), [])
-                self.assertTrue(m.update(game))
-            self.assertEqual({p.read_bytes() for p in copies}, {new.read_bytes()})
-            self.assertEqual({p: p.read_bytes() for p in others}, others)
+    def game(self, info):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        game = Path(d.name)
+        (game / "gameinfo.gi").write_bytes(info)
+        (game / "addons").mkdir()
+        (game / "addons/pak01_dir.vpk").write_bytes(b"other mod")
+        patch = mock.patch.object(m, "build", side_effect=lambda _, out: m.write_vpk(out, {m.SCRIPT: b"1"}))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return game
+
+    def files(self, game):
+        return {p.relative_to(game).as_posix(): p.read_bytes() for p in game.rglob("*") if p.is_file()}
+
+    def test_install_then_remove(self):
+        for info in (self.PLAIN, self.MANAGER):
+            game = self.game(info)
+            before = self.files(game)
+            m.install(game)
+            installed = self.files(game)
+            found = installed["gameinfo.gi"]
+            paths = [line.split()[:2] for line in found.splitlines() if line.split()[:1] in ([b"Game"], [b"Mod"], [b"Write"])]
+            self.assertEqual(paths[0], [b"Game", b"citadel/deadlock_helper"])
+            self.assertEqual([paths.count([key, b"citadel"]) for key in (b"Game", b"Mod", b"Write")], [1, 1, 1])
+            self.assertEqual(found.count(b"\r\n"), found.count(b"\n") if info is self.PLAIN else 0)
+            m.install(game)
+            self.assertEqual(self.files(game), installed)
+            m.remove(game)
+            self.assertEqual(self.files(game), before)
+            self.assertFalse((game / m.FOLDER).exists())
+            m.remove(game)  # nothing left to remove
+            self.assertEqual(self.files(game), before)
+
+    def test_unknown_gameinfo_is_left_alone(self):
+        game = self.game(b"SearchPaths // moved\n")
+        before = self.files(game)
+        self.assertRaises(ValueError, m.install, game)
+        self.assertEqual(self.files(game), before)
+
+    def test_nothing_changes_while_the_game_is_running(self):
+        game = self.game(self.PLAIN)
+        m.install(game)
+        for change, info in ((m.install, self.PLAIN), (m.remove, (game / "gameinfo.gi").read_bytes())):
+            (game / "gameinfo.gi").write_bytes(info)
+            before = self.files(game)
+            with open(m.mod_path(game), "rb"):
+                self.assertRaises(PermissionError, change, game)
+            self.assertEqual(self.files(game), before)
+
+    def test_status_follows_the_files(self):
+        game = self.game(self.PLAIN)
+        pak = game / "pak01_dir.vpk"
+        pak.write_bytes(b"")
+        with mock.patch.object(m, "Vpk"), mock.patch.object(m, "layout_ok", return_value=True) as layout_ok:
+            self.assertEqual(m.status(game), m.NOT_INSTALLED)
+            m.install(game)
+            self.assertEqual(m.status(game), m.INSTALLED)
+            (game / "gameinfo.gi").write_bytes(self.PLAIN)  # a game update or a mod manager
+            self.assertEqual(m.status(game), m.TURNED_OFF)
+            m.install(game)
+            self.assertEqual((m.status(game), layout_ok.call_count), (m.INSTALLED, 1))
+            layout_ok.return_value = False
+            os.utime(pak, (0, 0))
+            self.assertEqual(m.status(game), m.OUT_OF_DATE)
+            m.remove(game)
+            self.assertEqual(m.status(game), m.NOT_INSTALLED)
 
 
 def pack(raw):
@@ -453,7 +549,7 @@ class FollowGameTest(unittest.TestCase):
 class ErrorTest(unittest.TestCase):
     def setUp(self):
         self.app = a = h.App.__new__(h.App)  # no window
-        a.root, a.tray, a.jobs = mock.Mock(), mock.Mock(), h.queue.Queue()
+        a.root, a.move, a.tray, a.jobs = mock.Mock(), mock.Mock(), mock.Mock(), h.queue.Queue()
         a.builds, a.current, a.enemies, a.owned, a.clock, a.key, a.key_code = {}, None, [], set(), None, "F8", 0x77
 
     def test_quits_even_if_settings_cannot_be_saved(self):
@@ -522,6 +618,25 @@ class LoadingTest(unittest.TestCase):
             self.assertIn(words, self.app.status)
             self.assertEqual((log.call_count, self.app.jobs.empty()), (logged, True))
 
+    def test_changing_the_mod_updates_its_status_unless_it_fails(self):
+        self.app.log.path, self.app.mod_status = Path("citadel/console.log"), mock.Mock()
+        self.app.dialog, self.app.mod_result = mock.Mock(), mock.Mock()
+        shown = self.app.mod_result.configure
+        with mock.patch.object(m, "status", return_value=m.INSTALLED):
+            for error, words in ((PermissionError(), "✗ Close Deadlock"), (OSError("full"), "✗ The mod could not"), (ValueError("no"), "✗ no")):
+                self.app.change_mod(mock.Mock(side_effect=error), "Done")
+                self.app.run.call_args.args[0]()()
+                self.assertIn(words, shown.call_args.kwargs["text"])
+            self.app.mod_status.set.assert_not_called()
+            self.app.change_mod(mock.Mock(), "Done")
+            self.app.run.call_args.args[0]()()
+        self.app.mod_status.set.assert_called_once_with(m.INSTALLED)
+        self.assertEqual((self.app.status, shown.call_args.kwargs["text"]), ("Done", "✓ Done"))
+        shown.reset_mock()
+        self.app.dialog.winfo_exists.return_value = False  # Settings closed before the end
+        self.app.show_mod_result("Done", True)
+        shown.assert_not_called()
+
     def test_missing_statistics_are_asked_again(self):
         for found, times in (({}, 1), ({6: {}}, 1)):
             self.app.items = ITEMS
@@ -529,12 +644,19 @@ class LoadingTest(unittest.TestCase):
                 self.app.load_matchups(14, False)()
             self.assertEqual(self.app.root.after.call_count, times)
 
-    def test_unreadable_game_files_do_not_stop_loading(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "OUT", Path(d)):
-            self.assertFalse(m.outdated(d))  # missing
+    def test_unreadable_game_files_keep_the_last_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            m.mod_path(d).parent.mkdir()
+            m.mod_path(d).write_bytes(b"")
+            self.app.log.path, self.app.mod_status = Path(d) / "console.log", mock.Mock()
+            self.assertIsNone(m.status(d))  # missing
             for content in (b"", b"x" * 40, struct.pack("<3I", 0x55AA1234, 1, 99) + b"txt\0a\0b\0"):
                 (Path(d) / "pak01_dir.vpk").write_bytes(content)
-                self.assertFalse(m.outdated(d))
+                self.assertIsNone(m.status(d))
+            with mock.patch.object(m, "layout_ok_in", return_value=True):
+                self.assertIsNone(m.status(d))  # no gameinfo.gi
+            self.app.mod_status_job()()
+        self.app.mod_status.set.assert_not_called()
 
 
 class InstanceTest(unittest.TestCase):
@@ -573,12 +695,12 @@ class KeyTest(unittest.TestCase):
 class ClickThroughTest(unittest.TestCase):
     def test_only_the_mouse_style_changes(self):
         app = h.App.__new__(h.App)  # no window
-        app.hwnd = 5
+        app.hwnds = [5, 6]
         for on, before, after in ((True, 0x08080088, 0x080800A8), (False, 0x080800A8, 0x08080088)):
             with mock.patch.object(h.ctypes, "windll") as windll:
                 windll.user32.GetWindowLongW.return_value = before
                 app.let_clicks_through(on)
-                windll.user32.SetWindowLongW.assert_called_once_with(5, -20, after)
+                self.assertEqual(windll.user32.SetWindowLongW.mock_calls, [mock.call(5, -20, after), mock.call(6, -20, after)])
 
 
 class CursorTest(unittest.TestCase):
@@ -607,6 +729,53 @@ class TrayTest(unittest.TestCase):
         t.notify.assert_not_called()
         t.handle(5, t.restarted, 0, 0)  # the icon comes back when the taskbar restarts
         t.notify.assert_called_once_with(0, t.data)
+
+
+class LanguageTest(unittest.TestCase):
+    RAW = ([{"id": 1, "type": "upgrade", "class_name": "a", "name": "Knockdown", "shopable": True}],
+           [{"id": 7, "name": "Wraith", "player_selectable": True}])
+    FRENCH = [{"id": 1, "name": "Mise\xa0à terre"}], [{"id": 7, "name": "Scopa"}]
+
+    def load(self, *answers):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(data, "CACHE", Path(d) / "c.json"), \
+                mock.patch.object(data, "fetch", side_effect=[*self.RAW, *answers]):
+            return data.load_assets("french")
+
+    def test_game_names_are_recognized_and_shown_while_rules_use_english(self):
+        items, heroes = self.load(*self.FRENCH)
+        self.assertEqual((items[1]["name"], heroes[7]["name"], threats.english(items[1])), ("Mise\xa0à terre", "Scopa", "Knockdown"))
+        for name in "mise à terre", "MISE\xa0À TERRE", "knockdown":
+            self.assertEqual(live.recognized({name, "?"}, items), {1}, name)
+        self.assertEqual(data.by_name(heroes), {"wraith": 7, "scopa": 7})
+
+    def test_unknown_language_falls_back_to_english(self):
+        items, _ = self.load(HTTPError("u", 400, "Bad Request", {}, None))
+        self.assertEqual(items[1]["name"], "Knockdown")
+
+    def test_language_in_use(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(live, "steam_value", return_value="german"):
+            log = Path(d) / "common/Deadlock/game/citadel/console.log"
+            self.assertEqual((live.game_language(None), live.game_language(log)), ("english", "english"))
+            manifest = Path(d) / "appmanifest_1422450.acf"
+            manifest.write_text('"UserConfig" { "language" "english" } "MountedConfig" { "language"\t"french" }')
+            self.assertEqual(live.game_language(log), "french")
+            manifest.write_text("{}")
+            self.assertEqual(live.game_language(log), "german")
+
+
+class SetupTest(unittest.TestCase):
+    def test_only_what_is_missing_is_asked(self):
+        a = h.App.__new__(h.App)  # no window
+        a.log, a.mod_status = live.LiveLog(None), mock.Mock()
+        self.assertIn("not found", a.setup()[0])
+        with tempfile.TemporaryDirectory() as d:
+            a.log = live.LiveLog(Path(d) / "console.log")
+            a.mod_status.get.return_value = m.NOT_INSTALLED
+            self.assertEqual(len(a.setup()), 2)
+            a.log.path.touch()
+            self.assertIn("Install the mod", *a.setup())
+            a.mod_status.get.return_value = m.INSTALLED
+            self.assertEqual(a.setup(), [])
 
 
 class ImagesTest(unittest.TestCase):
@@ -647,6 +816,12 @@ class AdviceTest(unittest.TestCase):
         gun, spirit = {"hero": 10, "souls": 20000}, {"hero": 11, "souls": 20000}
         self.assertEqual(set(self.tips([gun, {**spirit, "souls": 5000}])), {3, 5})
         self.assertEqual(self.tips([{**gun, "souls": 5000}, spirit]), [4])
+
+    def test_damage_type_is_named_whatever_item_comes_last(self):
+        items = {**ITEMS, 99: {"name": "Other", "cost": 800, "slot": "weapon", "shop": True, "parts": []}}
+        for hero, words in ((10, "more bullet damage"), (11, "more spirit damage")):
+            tips = advice.advise(BUILD, [{"hero": hero, "souls": None}], {2}, items, HEROES)[1]
+            self.assertIn(words, tips[0][1])
 
     def test_measured_damage_outweighs_the_estimate_once_there_is_enough(self):
         enemies = [{"hero": 11, "souls": None}]  # mostly spirit
@@ -714,19 +889,40 @@ class DraftTest(unittest.TestCase):
     ITEMS, HEROES = MatchupTest.ITEMS, MatchupTest.HEROES
 
     def rank(self, *options, vs=None, **wins):
-        """wins: i6=1 means 1 point more than the average item; vs: {item: {enemy: (lift, win)}}"""
-        mine = {int(k[1:]): {"buys": 10 ** 9, "win": w, "vs": {e: (10 ** 9, *v) for e, v in (vs or {}).get(int(k[1:]), {}).items()}}
-                for k, w in wins.items()}
+        """wins: i6=1 means 1 point more than the average item on your hero; vs: {item: {enemy: win}}, on all heroes"""
+        mine = {int(k[1:]): {"buys": 10 ** 9, "win": w, "vs": {}} for k, w in wins.items()}
+        everyone = {i: {"buys": 10 ** 9, "win": 0, "vs": {e: (10 ** 6, 1, win) for e, win in v.items()}} for i, v in (vs or {}).items()}
         return advice.rank_draft([{"name": n, **more} for n, more in options], [{"hero": 20, "souls": None}],
-                                 self.ITEMS, self.HEROES, mine)
+                                 self.ITEMS, self.HEROES, mine, everyone)
 
     def test_wins_then_enhanced_then_enemies_decide(self):
         a, b = ("knockdown", {}), ("decay", {})
         self.assertEqual([r[0] for r in self.rank(a, b, i6=1, i7=0)], [6, 7])
         self.assertEqual([r[0] for r in self.rank(a, ("decay", {"enhanced": True}), i6=1, i7=0)], [7, 6])
-        ranked = self.rank(a, b, i6=1, i7=0, vs={7: {20: (1, 3)}})
+        ranked = self.rank(a, b, i6=1, i7=0, vs={6: {20: -3}, 7: {20: 3}})
         self.assertEqual([r[0] for r in ranked], [7, 6])
         self.assertIn("good against H20", ranked[0][3])
+        self.assertIn("weak against H20", ranked[1][3])
+
+    def test_enemies_count_for_a_third(self):
+        ranked = self.rank(("knockdown", {}), ("decay", {}), i6=1, i7=0, vs={6: {20: -1}, 7: {20: 1}})
+        self.assertEqual([r[0] for r in ranked], [6, 7])
+
+    def test_enemies_are_compared_at_the_same_price(self):
+        # Every 3200 item does well against H20: that says nothing about these two.
+        ranked = self.rank(("knockdown", {}), ("shrink ray", {}), i6=0, i9=1, vs={6: {20: 9}, 7: {20: 9}, 9: {20: -9}})
+        self.assertEqual([(r[0], round(r[2], 2)) for r in ranked], [(9, 1), (6, 0)])
+
+    def test_a_result_on_your_hero_only_against_an_enemy_is_noise(self):
+        mine = {6: {"buys": 10 ** 9, "win": 0, "vs": {20: (10 ** 9, 1, 30)}}}
+        ranked = advice.rank_draft([{"name": "knockdown"}], [{"hero": 20, "souls": None}], self.ITEMS, self.HEROES, mine)
+        self.assertEqual(ranked[0][2], 0)
+
+    def test_close_choices_are_said_to_be(self):
+        a, b = ("knockdown", {}), ("decay", {})
+        self.assertIn("close call with Decay", self.rank(a, b, i6=0.2, i7=0)[0][3])
+        self.assertNotIn("close call", self.rank(a, b, i6=1, i7=0)[0][3])
+        self.assertNotIn("close call", self.rank(a, b)[0][3])  # no statistics
 
     def test_legendary_is_ranked_and_unknown_comes_last(self):
         ranked = self.rank(("???", {"rare": True, "bonus": 1}), ("shrink ray", {"legendary": True}), i9=-5)
@@ -776,6 +972,56 @@ class OrderTest(unittest.TestCase):
         self.assertIsNone(advice.stage({**match, "clock": None}))
 
 
+class MoveTest(unittest.TestCase):
+    def move(self, enemies=0, allies=0, me=False, boss=True, rift=None, minute=23, seen=None):
+        team = lambda dead, size: [{"dead": n < dead} for n in range(size)]
+        return advice.next_move({"me": {"dead": me}, "enemies": team(enemies, 6), "allies": team(allies, 5), "boss": boss, "rift": rift,
+                                 "clock": None if minute is None else minute * 60, "rift_seen": seen})[0]
+
+    def test_the_most_urgent_comes_first(self):
+        self.assertEqual(self.move(), "Farm")
+        self.assertEqual(self.move(enemies=3, rift="open"), "Take the Rejuvenator")
+        self.assertEqual(self.move(enemies=3, boss=False), "Take a tower")
+        self.assertEqual(self.move(enemies=3, allies=2), "Farm")  # an even fight
+        self.assertEqual(self.move(rift="soon"), "Go to the rift")
+        self.assertEqual(self.move(rift="open"), "Go to the rift")
+        self.assertEqual(self.move(allies=2, rift="open"), "Play safe")
+        self.assertEqual(self.move(enemies=6, me=True), "You are dead")
+
+    def test_the_mid_boss_waits_for_the_late_game(self):
+        self.assertEqual(self.move(enemies=3, minute=13), "Take a tower")
+        self.assertEqual(self.move(enemies=3, minute=20), "Take the Rejuvenator")
+        self.assertEqual(self.move(enemies=3, minute=None), "Take a tower")
+
+    def test_the_base_comes_first_when_the_match_can_end(self):
+        self.assertEqual(self.move(enemies=5, minute=30), "Attack the base")
+        self.assertEqual(self.move(enemies=5, minute=29), "Take the Rejuvenator")
+        self.assertEqual(self.move(enemies=4, minute=40), "Take the Rejuvenator")
+        self.assertEqual(self.move(enemies=5, allies=4, minute=40), "Farm")
+
+    def test_early_deaths_are_too_short_to_matter(self):
+        self.assertEqual(self.move(enemies=3, minute=5), "Farm your lane")
+        self.assertEqual(self.move(allies=2, minute=5), "Farm your lane")
+        self.assertEqual(self.move(allies=2, minute=8), "Play safe")
+
+    def test_everyone_is_read_as_dead_while_loading(self):
+        self.assertEqual(self.move(enemies=5, allies=2, me=True, minute=0), "Farm your lane")
+
+    def test_get_ready_for_the_urn(self):
+        moves = {m: self.move(minute=m, seen=0) for m in (4.5, 8.9, 9, 9.9, 10, 13.9, 14, 15, 24.5)}
+        self.assertEqual([m for m, move in moves.items() if move == "Get ready for the urn"], [9, 9.9, 14, 24.5])
+        self.assertEqual(self.move(minute=14.5, rift="soon"), "Go to the rift")
+
+    def test_get_ready_for_the_rift(self):
+        ready = lambda seen, *minutes: [m for m in minutes if self.move(minute=m, seen=seen) == "Get ready for the rift"]
+        self.assertEqual(ready(None, 8.5, 10, 11.9, 12, 13), [10, 11.9])  # never seen: no guess after the first one
+        self.assertEqual(ready(11, 11.5, 15.9, 16, 18.9, 19), [16, 18.9])
+
+    def test_unknown_deaths_do_not_count(self):
+        self.assertEqual(self.move(), advice.next_move({"me": {"dead": None}, "enemies": [{"dead": None}] * 6, "allies": [], "boss": True,
+                                                        "rift": None, "clock": None, "rift_seen": None})[0])
+
+
 class SurviveTest(unittest.TestCase):
     """Damage or defense first."""
     MINE = {1: {"buys": 100, "minute": 3, "vs": {}}, 4: {"buys": 50, "minute": 20, "vs": {}}}
@@ -807,6 +1053,50 @@ class SurviveTest(unittest.TestCase):
         mine = {3: {"buys": 90, "minute": 5, "vs": {}}, 5: {"buys": 50, "minute": 30, "vs": {}}}
         self.assertEqual(self.ask((9000, 10000), now=18, mine=mine)[1][0], 3)
         self.assertEqual(self.ask((9000, 10000), now=30, mine=mine)[1][0], 5)
+
+
+class ThreatTest(unittest.TestCase):
+    """H20 makes players buy Decay, H21 does not."""
+    ITEMS = {**MatchupTest.ITEMS, 10: {"name": "Healbane", "cost": 1600, "slot": "vitality", "shop": True, "parts": []}}
+    HEROES = MatchupTest.HEROES
+    EVERYONE = {7: {"buys": 10 ** 6, "vs": {20: (10 ** 9, 1.3, -3), 21: (10 ** 9, 0.9, 0)}},
+                10: {"buys": 10 ** 6, "vs": {20: (10 ** 9, 1.3, -3), 21: (10 ** 9, 0.9, 0)}}}
+
+    def advise(self, *souls, owned=(), kills=(5, 5), wpa=0):
+        enemies = [{"hero": h, "souls": s, "kills": k} for h, s, k in zip((20, 21), souls, kills)]
+        mine = {**self.EVERYONE, 7: {**self.EVERYONE[7], "wpa": wpa}}
+        known = enemies, {2, *owned}, self.ITEMS, self.HEROES
+        return advice.advise(BUILD, *known, mine=mine, everyone=self.EVERYONE)[1], advice.answered(*known, self.EVERYONE)
+
+    def test_only_a_dangerous_healer_calls_for_an_answer(self):
+        self.assertEqual(self.advise(20000, 20000)[0], [])
+        self.assertEqual(self.advise(10000, 40000)[0], [])  # the rich one does not heal
+        tips = self.advise(40000, 20000)[0]
+        self.assertEqual(len(tips), 1)  # one answer is enough
+        self.assertIn("answers H20, ahead of the other enemies: heals a lot", tips[0][1])
+
+    def test_kills_make_an_enemy_dangerous_too(self):
+        self.assertEqual(len(self.advise(20000, 20000, kills=(15, 0))[0]), 1)
+        self.assertEqual(threats.dangers([{"kills": None}, {"kills": None}]), [1, 1])
+
+    def test_item_value_chooses_the_answer(self):
+        self.assertEqual(self.advise(40000, 20000, wpa=1)[0][0][0], 7)
+        self.assertEqual(self.advise(40000, 20000, wpa=-1)[0][0][0], 10)
+
+    def test_item_value_alone_is_no_reason_to_leave_the_build(self):
+        self.assertEqual(self.advise(20000, 20000, wpa=9)[0], [])
+        self.assertIn("+9.0% wins on your hero", self.advise(40000, 20000, wpa=9)[0][0][1])
+
+    def test_a_threat_around_the_limit_does_not_flicker(self):
+        enemies = [{"hero": 20, "souls": 24400}, {"hero": 21, "souls": 15600}]  # danger 1.22
+        self.assertEqual(threats.find(enemies, self.ITEMS, self.EVERYONE, shown=6), [])
+        self.assertEqual([t["kind"] for t in threats.find(enemies, self.ITEMS, self.EVERYONE, shown=7)], ["healing"])
+
+    def test_an_owned_answer_is_said_and_not_doubled(self):
+        tips, said = self.advise(40000, 20000, owned=[10])
+        self.assertEqual(tips, [])
+        self.assertEqual(said, ["H20 is ahead of the other enemies (heals a lot): you already have Healbane."])
+        self.assertEqual(self.advise(20000, 20000, owned=[10])[1], [])
 
 
 class LateGameTest(unittest.TestCase):
@@ -841,6 +1131,46 @@ class LateGameTest(unittest.TestCase):
         self.assertTrue(advice.is_late(self.BUILD, {2, 30}, self.ITEMS, None))
 
 
+class LaneTest(unittest.TestCase):
+    ITEMS = {**ITEMS, 6: {"name": "Debuff Reducer", "cost": 1600, "slot": "vitality", "shop": True, "parts": []}}
+    USUAL = {1: {"buys": 9000, "share": 0.5, "win": 0, "sell": None}, 5: {"buys": 900, "share": 0.1, "win": 0, "sell": (0.2, 33)},
+             6: {"buys": 900, "share": 0.1, "win": 0, "sell": (0.6, 25)}}
+
+    def tips(self, owned=(), rivals=(10,), **six):
+        stats = {**self.USUAL, 6: {"buys": 400, "share": 0.2, "win": 0, **six}}
+        return advice.lane_tips(BUILD, rivals, set(owned), self.ITEMS, HEROES, self.USUAL, {10: stats, 11: stats})
+
+    def test_item_bought_more_often_on_this_lane(self):
+        self.assertEqual(self.tips(), [(6, "bought 2.0x as often against Haze on your lane · 60% sell it, around 25 min")])
+        self.assertEqual(len(self.tips(rivals=(10, 11))), 1)  # the same item for both
+
+    def test_silent_when_nothing_stands_out(self):
+        for tips in (self.tips(share=0.11), self.tips(buys=50), self.tips(win=-9), self.tips(owned=[6]), self.tips(rivals=()),
+                     self.tips(rivals=(12,)), advice.lane_tips(BUILD, [10], set(), self.ITEMS, HEROES, {}, {10: self.USUAL})):
+            self.assertEqual(tips, [])
+
+    def test_only_old_items_the_build_does_not_use_are_sold(self):
+        sell = lambda held, minute: advice.to_sell(BUILD, set(held), self.ITEMS, self.USUAL, minute)
+        self.assertEqual(sell([1, 3, 5, 6], 24), [])
+        self.assertEqual(sell([1, 3, 5, 6], 26), [6])
+        self.assertEqual(sell([1, 3, 5, 6], 40), [6, 5])
+        self.assertEqual(advice.to_sell({"categories": []}, {1, 2}, self.ITEMS, {}, 40), [])  # component of an item held
+
+    def test_statistics(self):
+        rows = [{"item_id": i, "matches": n, "wins": w, "sold": n // 2, "avg_sell_time_s": 1200} for i, n, w in
+                ((1, 300, 150), (6, 100, 70), (999, 5000, 1))]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(data, "COUNTERS", Path(d) / "c"), \
+                mock.patch.object(data, "download", return_value=json.dumps(rows).encode()) as get:
+            for _ in range(2):  # downloaded, then read from disk
+                found = data.load_lane(self.ITEMS, 14, 10)
+                self.assertEqual((found[6]["share"], found[6]["win"], list(found[6]["sell"])), (0.25, 15, [0.5, 20]))
+                self.assertIsNone(found[1]["sell"])  # its upgrade also counts as a sale
+            self.assertEqual(get.call_count, 1)
+            data.load_lane(self.ITEMS, 14)
+            self.assertNotIn("enemy", get.call_args[0][0])
+            self.assertEqual(get.call_count, 2)  # not the same copy
+
+
 class MatchupDataTest(unittest.TestCase):
     ROWS = [{"item_id": i, "bucket": b, "matches": n, "wins": w, "avg_buy_time_s": 60 * b} for i, b, n, w in
             ((6, 20, 30, 24), (1, 20, 70, 35), (6, 21, 10, 5), (1, 21, 90, 45), (999, 21, 5000, 1), (1, 22, 0, 0))]
@@ -857,8 +1187,9 @@ class MatchupDataTest(unittest.TestCase):
                 mock.patch.object(data, "download", return_value=json.dumps(self.ROWS).encode()) as get:
             found = data.load_matchups(ITEMS | MatchupTest.ITEMS, 14)
             self.assertEqual(data.load_matchups(MatchupTest.ITEMS, 14), found)
-            self.assertEqual(get.call_count, 1)
-            self.assertIn("&hero_ids=14", get.call_args[0][0])
+            asked = [c.args[0] for c in get.call_args_list]
+            self.assertEqual(sum("/item-stats?" in url for url in asked), 1)
+            self.assertTrue(all("&hero_ids=14" in url for url in asked))
             data.load_matchups(MatchupTest.ITEMS)
             self.assertNotIn("hero_ids", get.call_args[0][0])
             os.utime(data.COUNTERS / "14.json", (0, 0))
@@ -867,6 +1198,22 @@ class MatchupDataTest(unittest.TestCase):
             self.assertEqual(data.load_matchups(MatchupTest.ITEMS, 15), {})
             self.assertEqual(data.load_matchups(MatchupTest.ITEMS, 14, True), {})  # not the normal matches' copy
             self.assertIn("game_mode=street_brawl", get.call_args[0][0])
+
+    def test_item_value_keeps_the_certain_part(self):
+        rows = [{"item_id": i, "wpa_low": low, "wpa_high": high} for i, low, high in ((1, 1, 3), (2, -3, -1), (3, -1, 2))]
+        self.assertEqual(data.item_values(rows), {1: 1, 2: -1, 3: 0})
+        for changed in ([{"item_id": 1}], {"error": "gone"}, [{"item_id": 1, "wpa_low": None, "wpa_high": 1}]):
+            self.assertRaises(ValueError, data.item_values, changed)
+
+    def test_item_value_is_added_and_its_failure_keeps_the_matchups(self):
+        values = [{"item_id": 6, "wpa_low": 1, "wpa_high": 3}, {"item_id": 999, "wpa_low": 1, "wpa_high": 3}]
+        for answer, wpa in ((values, 1), ({"error": "gone"}, None)):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(data, "COUNTERS", Path(d) / "c"), \
+                    mock.patch.object(data, "download", side_effect=lambda url, _: json.dumps(
+                        answer if "wpa" in url else self.ROWS).encode()):
+                for _ in range(2):  # downloaded, then read from disk
+                    found = data.load_matchups(MatchupTest.ITEMS, 14)
+                    self.assertEqual((sorted(found), found[6].get("wpa")), ([1, 6], wpa))
 
 
 if __name__ == "__main__":

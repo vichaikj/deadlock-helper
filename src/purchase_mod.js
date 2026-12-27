@@ -1,6 +1,7 @@
 "use strict";
 
-// Writes the items YOU own, the damage YOU take and YOUR Street Brawl choices to the console, as the interface already shows them.
+// Writes the items YOU own, the damage YOU take, YOUR Street Brawl choices, the top bar (heroes, souls, score, mid boss
+// and clock) and the rift to the console, as the interface already shows them.
 // Reads nothing hidden and triggers no action.
 (function () {
   var TAG = "[DLH-ITEMS] ";
@@ -187,15 +188,156 @@
     }
   };
 
+  // The top bar: each team's heroes, souls and score, and the clock. Player names are left out.
+  var teams = [{ id: "TeamFriendly", side: "friendly" }, { id: "TeamEnemy", side: "enemy" }];
+  // Other panels use the same ids for their teams, so find the bar itself first, level by level as it is near the top.
+  var topBar = null;
+  var findTopBar = function () {
+    if (topBar && topBar.IsValid()) return topBar;
+    var level = [root];
+    while (level[0].GetParent()) level = [level[0].GetParent()];
+    topBar = null;
+    while (level.length && !topBar) {
+      topBar = level.filter(function (panel) { return panel.paneltype === "CitadelHudTopBar"; })[0] || null;
+      level = level.reduce(function (next, panel) { return next.concat(panel.Children()); }, []);
+    }
+    return topBar;
+  };
+  var shown = function (panel, key) {
+    var text = String($.Localize(key, panel));
+    return text && text.indexOf("{") < 0 ? text : null;
+  };
+  var shownNumber = function (panel, key) {
+    var number = parseInt(shown(panel, key), 10);
+    return isNaN(number) ? null : number;
+  };
+  // A value is also found from the panels inside a player's, so stop at the first one that knows it.
+  var playersIn = function (panel) {
+    return panel.Children().reduce(function (found, child) {
+      return found.concat(shown(child, "{s:player_name}") === null ? playersIn(child) : child);
+    }, []);
+  };
+  var readClock = function (bar) {
+    var label = bar.FindChildTraverse("GameTime");
+    if (!label) return null;
+    var text = shown(label, "{s:game_clock}") || String(label.text || "").replace(/<[^>]*>/g, "");
+    return text && text.indexOf("{") < 0 ? text : null;
+  };
+  var reportTeams = function () {
+    var bar = findTopBar();
+    teams.forEach(function (team) {
+      var panel = bar && bar.FindChildTraverse(team.id);
+      var message = { v: 2, side: team.side, clock: bar ? readClock(bar) : null, players: [] };
+      if (panel) {
+        message.players = playersIn(panel).map(function (player) {
+          return { hid: shownNumber(player, "{i:hero_id}"), hn: shown(player, "{s:hero_name}"), s: shown(player, "{s:gold}"),
+            k: shownNumber(player, "{i:kills}"), d: shownNumber(player, "{i:deaths}"), a: shownNumber(player, "{i:assists}"),
+            me: player.BHasClass("LocalPlayer"), dead: player.BHasClass("Dead"), near: player.BHasClass("IsInLocalPlayerLane"),
+            lane: [1, 4, 6].filter(function (lane) { return player.BHasClass("LaneNum" + lane); })[0] || null };
+        });
+      }
+      // Enough to understand a failed read without guessing.
+      if (!message.clock || !message.players.length) {
+        message.debug = { bar: !!bar, panel: !!panel, type: panel ? panel.paneltype : "", children: panel ? panel.GetChildCount() : 0 };
+      }
+      var line = JSON.stringify(message);
+      team.quiet = (team.quiet || 0) + 1;
+      if (line !== team.last || team.quiet >= 10) {
+        $.Msg("[DLH-TEAMS] " + line);
+        team.last = line;
+        team.quiet = 0;
+      }
+    });
+  };
+
+  // The mid boss and the rift, from the minimap: the top bar only shows the boss as available once it has come back.
+  var minimap = null;
+  var mapIcons = function (name) {
+    if (!minimap || !minimap.IsValid()) {
+      var top = root;
+      while (top.GetParent()) top = top.GetParent();
+      minimap = top.FindChildTraverse("hud_minimap");
+    }
+    return minimap ? minimap.FindChildrenWithClassTraverse(name) : [];
+  };
+  var lastMap = "";
+  var quietMap = 0;
+  var reportMap = function () {
+    // Every place where a rift can open has its icon: only the one in use is "active".
+    var rift = mapIcons("capture_point").filter(function (icon) { return icon.BHasClass("active"); })[0];
+    var line = JSON.stringify({ v: 1, boss: mapIcons("midboss_spawned").length > 0,
+      rift: rift ? (rift.BHasClass("koth_warning") ? "soon" : "open") : null });
+    quietMap++;
+    if (line !== lastMap || quietMap >= 20) {
+      $.Msg("[DLH-MAP] " + line);
+      lastMap = line;
+      quietMap = 0;
+    }
+  };
+
+  // shortcut: temporary probe to detect fights and the end of a rift, read by hand in console.log;
+  // remove it once we know what can be read.
+  var probed = {};
+  var probe = function (kind, message) {
+    var line = "[DLH-PROBE] " + kind + " " + JSON.stringify(message);
+    if (line !== probed[kind]) $.Msg(line);
+    probed[kind] = line;
+  };
+  var classesOf = function (panel, names) {
+    return names.filter(function (name) { return panel.BHasClass(name); }).join(" ");
+  };
+  var labelText = function (panel) {
+    var text = String((panel && panel.text) || "");
+    return text.indexOf("{") >= 0 ? String($.Localize(text, panel)) : text;
+  };
+  var reportProbe = function () {
+    var bar = findTopBar();
+    var clock = bar && readClock(bar);
+    probe("respawn", teams.map(function (team) {
+      var panel = bar && bar.FindChildTraverse(team.id);
+      return panel ? playersIn(panel).filter(function (player) { return player.BHasClass("Dead"); }).map(function (player) {
+        return [shown(player, "{s:hero_name}")].concat(player.FindChildrenWithClassTraverse("RespawnTimer").map(labelText));
+      }) : null;
+    }));
+
+    var icons = mapIcons("map_button");
+    // The position of a hidden icon is never written: it could give away an enemy you cannot see.
+    var place = function (icon) {
+      if (!icon.visible || icon.BHasClass("hide_button")) return "hidden";
+      var inWindow = icon.GetPositionWithinWindow ? icon.GetPositionWithinWindow() : null;
+      return [icon.actualxoffset, icon.actualyoffset].concat(inWindow ? [inWindow.x, inWindow.y] : []).map(Math.round);
+    };
+    var describe = function (names) {
+      return function (icon) { return [classesOf(icon, names), place(icon)]; };
+    };
+    var isPlayer = function (icon) { return icon.BHasClass("player"); };
+    probe("map", { found: !!minimap, icons: icons.length, players: icons.filter(isPlayer).length,
+      size: minimap ? [minimap.actuallayoutwidth, minimap.actuallayoutheight] : null });
+    // In two lines, as the game may cut a long one.
+    ["friend", "enemy"].forEach(function (side) {
+      probe(side, { clock: clock, icons: icons.filter(function (icon) { return isPlayer(icon) && icon.BHasClass(side); })
+        .map(describe(["localplayer", "PlayerDead", "lowHealth", "visible", "is_visible", "holding_idol"])) });
+    });
+    probe("objectives", icons.filter(function (icon) {
+      return !isPlayer(icon) && ["mid_boss", "capture_point", "idol_spawn", "idol_return_snippet", "rejuv_crystal"]
+        .some(function (name) { return icon.BHasClass(name); });
+    }).map(describe(["mid_boss", "midboss_spawned", "capture_point", "koth_warning", "active", "visible", "idol_spawn",
+      "idol_return_snippet", "rejuv_crystal", "yellowLane", "blueLane", "greenLane", "purpleLane", "friend", "enemy"])));
+  };
+
+  var ticks = 0;
   var tick = function () {
     if (!root || !root.IsValid()) return;
     try {
       var at = where();
       if (at === "mine") report();
-      // Several copies of this script run: one is enough for the damage and the choices.
+      // Several copies of this script run: one is enough for the damage, the choices and the teams.
       if (at !== "other" && root.id === "ModPurchasedPanelUniversal") {
         reportDamage(at === "wait");
         reportDraft(); // even when dead: you choose between two rounds
+        if (ticks++ % 2 === 0) reportTeams(); // the clock changes every second: this halves the size of the log
+        reportMap();
+        if (ticks % 5 === 0) reportProbe(); // last, so that a failure stops nothing else
       }
       if (at === "other" && ++foreign > 10) return; // another player's panel: stop
     } catch (error) {

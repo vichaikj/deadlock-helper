@@ -6,12 +6,14 @@ import time
 from pathlib import Path
 
 import game_builds
+from data import by_name, plain
 
 LIVE_TIMEOUT = 60  # the mod repeats its lines at least every 20 s
 
 
 def parse_souls(text):
-    m = re.fullmatch(r"([\d.,]+)\s*(k?)", re.sub(r"<[^>]*>", "", text or "").strip(), re.I)
+    # Any unit means thousands: "k", "mil", "Tsd.", "т."... depending on the game's language.
+    m = re.fullmatch(r"([\d.,]+)\s*([^\W\d]*)\.?", re.sub(r"<[^>]*>", "", text or "").strip())
     if not m:
         return None
     try:
@@ -32,13 +34,13 @@ def parse_clock(text):
 
 
 class LiveLog:
-    """Follows the [DMM-LIVE] (Deadlock Mod Manager's mod) and [DLH-ITEMS], [DLH-DAMAGE] and [DLH-DRAFT]
-    (purchase_mod.js) lines in console.log."""
+    """Follows the [DLH-TEAMS], [DLH-ITEMS], [DLH-DAMAGE], [DLH-DRAFT] and [DLH-MAP] lines of purchase_mod.js in console.log."""
 
-    TAG = "[DMM-LIVE] "
+    TEAMS_TAG = "[DLH-TEAMS] "
     ITEMS_TAG = "[DLH-ITEMS] "
     DAMAGE_TAG = "[DLH-DAMAGE] "
     DRAFT_TAG = "[DLH-DRAFT] "
+    MAP_TAG = "[DLH-MAP] "
 
     def __init__(self, path):
         self.path = Path(path) if path else None
@@ -47,6 +49,8 @@ class LiveLog:
         self.emptied, self.trusted = True, False  # inventory seen empty in this match; leftover items taken as bought again
         self.names, self.leftover = set(), set()  # last item names read; those still shown from the previous match
         self.choices = None  # (time, items to choose from) in Street Brawl
+        self.map = float("-inf"), {}  # (time, mid boss and rift)
+        self.rift_seen = None  # minute the last rift of this match was announced
         self.report = None  # last damage report read
         self.forget_damage()
         self.offset = self._size() or 0
@@ -118,8 +122,12 @@ class LiveLog:
         extra = len(found) - filled
         found |= {n for *_, bought in fresh for n in bought}
         self.unread = max(0, filled - len(found)) if extra < 0 else extra if self.trusted else 0
-        # Filled but unreadable slots are not an empty inventory.
-        return None if not fresh or (filled and not found) else found
+        # Filled but unreadable slots are not an empty inventory, nor is a filled panel gone silent, as during a long death.
+        return None if not fresh or (not found and any(slots for _, slots, *_ in self.bags.values())) else found
+
+    def held(self):
+        """Names the shop shows as owned: unlike bag(), without the items you sold there."""
+        return self.names - self.leftover
 
     def _draft_line(self, text, now):
         try:
@@ -136,6 +144,16 @@ class LiveLog:
         """
         now = time.monotonic() if now is None else now
         return self.choices[1] if self.choices and now - self.choices[0] <= LIVE_TIMEOUT else None
+
+    def _map_line(self, text, now):
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(msg, dict) and msg.get("v") == 1:
+            if msg.get("rift") and not self.map[1].get("rift") and self.clock is not None:
+                self.rift_seen = self.clock / 60
+            self.map = now, msg
 
     def forget_damage(self):
         self.past, self.life = (0, 0), (0, 0)  # (bullet damage, total damage)
@@ -173,14 +191,17 @@ class LiveLog:
         start = line.find(self.DRAFT_TAG)
         if start >= 0:
             return self._draft_line(line[start + len(self.DRAFT_TAG):], now)
+        start = line.find(self.MAP_TAG)
+        if start >= 0:
+            return self._map_line(line[start + len(self.MAP_TAG):], now)
         start = line.find(self.ITEMS_TAG)
         if start >= 0:
             return self._items_line(line[start + len(self.ITEMS_TAG):], now)
-        start = line.find(self.TAG)
+        start = line.find(self.TEAMS_TAG)
         if start < 0:
             return
         try:
-            msg = json.loads(line[start + len(self.TAG):])
+            msg = json.loads(line[start + len(self.TEAMS_TAG):])
         except ValueError:
             return
         if not isinstance(msg, dict) or msg.get("v") != 2:
@@ -188,7 +209,7 @@ class LiveLog:
         clock = parse_clock(msg.get("clock"))
         if clock is not None:
             if self.clock is not None and clock < self.clock - 30:
-                self.sides = {}  # new match
+                self.sides, self.rift_seen = {}, None  # new match
                 self.bags, self.leftover, self.emptied, self.trusted = {}, self.names, False, False
                 self.forget_damage()
             self.clock = clock
@@ -196,9 +217,13 @@ class LiveLog:
         self.last_seen = now
 
     def state(self, now=None, heroes=None):
-        """{"me", "allies", "enemies", "clock"} if a match is in progress and your team is identified.
+        """{"me", "allies", "enemies", "clock", "boss", "rift", "rift_seen"} if a match is in progress and your team is identified.
 
-        A player is {"hero", "souls", "kills", "deaths", "assists", "dead"}, None where unknown. Names are left out.
+        "boss" is whether the mid boss is there, "rift" is "soon", "open" or None,
+        and "rift_seen" the minute the last one was announced, None if none was.
+
+        A player is {"hero", "souls", "kills", "deaths", "assists", "dead", "lane"}, None where unknown, "lane" being whether
+        they are on your lane. Names are left out.
         """
         now = time.monotonic() if now is None else now
         if self.last_seen is None or now - self.last_seen > LIVE_TIMEOUT:
@@ -208,21 +233,25 @@ class LiveLog:
         if mine is None:
             return None
         # The mod often leaves "hid" empty: the hero is then found by name.
-        # shortcut: English names only; query the API in the game's language if it is no longer in English.
-        ids = {v["name"].lower(): k for k, v in (heroes or {}).items()}
+        ids = by_name(heroes or {})
 
         def hero(p):
-            return p.get("hid") or ids.get((p.get("hn") or "").lower())
+            return p.get("hid") or ids.get(plain(p.get("hn")))
+
+        me = next(p for p in self.sides[mine] if p.get("me"))
+        field = self.map[1] if now - self.map[0] <= LIVE_TIMEOUT else {}
 
         def player(p):
             return {"hero": hero(p), "souls": parse_souls(p.get("s")), "kills": p.get("k"),
-                    "deaths": p.get("d"), "assists": p.get("a"), "dead": p.get("dead")}
-        me = next(p for p in self.sides[mine] if p.get("me"))
+                    "deaths": p.get("d"), "assists": p.get("a"), "dead": p.get("dead"),
+                    # Two signs, as the game may only set the first one on allies.
+                    "lane": bool(p.get("near") or p.get("lane") and p.get("lane") == me.get("lane"))}
         return {
             "me": player(me),
             "allies": [player(p) for p in self.sides[mine] if p is not me and hero(p)],
             "enemies": [player(p) for s, ps in self.sides.items() if s != mine for p in ps if hero(p)],
-            "clock": self.clock,
+            "clock": self.clock, "boss": bool(field.get("boss")), "rift": field.get("rift"),
+            "rift_seen": self.rift_seen,
         }
 
 
@@ -252,6 +281,12 @@ class Recorder:
             pass  # a full or locked disk must not stop the overlay
 
 
+def recognized(names, items):
+    """IDs of the items with these names."""
+    ids = by_name(items)
+    return {ids[plain(n)] for n in names if plain(n) in ids}
+
+
 class Purchases:
     """Turns the inventory read on screen into items to tick.
 
@@ -267,8 +302,7 @@ class Purchases:
         if bag is None:
             self.empty_since, self.unknown = None, 0
             return set(), False
-        # shortcut: English names only; query the API in the game's language if it is no longer in English.
-        held = {i for i, v in items.items() if v["shop"] and v["name"].lower() in bag}
+        held = recognized(bag, items)
         self.unknown = len(bag) - len(held)
         if bag:
             self.empty_since = None
@@ -310,3 +344,13 @@ def find_log():
         if game.is_dir():
             return game / "console.log"
     return None
+
+
+def game_language(log):
+    """Steam's name for the language of the game, for example "french"."""
+    try:
+        manifest = (log.parents[4] / "appmanifest_1422450.acf").read_text(encoding="utf-8", errors="replace")
+        # The last one is the language in use; an earlier one may still be downloading.
+        return (re.findall(r'"language"\s+"(\w+)"', manifest) or [steam_value("", "Language")])[-1]
+    except (AttributeError, OSError):  # AttributeError: Deadlock not found
+        return "english"
