@@ -12,7 +12,7 @@ game memory and sends no key presses. The mod it installs only writes what the i
    then "Run anyway" if you trust whoever sent it to you.
 2. In Steam, open Deadlock's properties and add `-condebug` to the launch options: the game then writes `console.log`.
 
-   <img src="docs/launch-option.gif" width="337" alt="Steam: right-click Deadlock, Properties, General, then type -condebug in the launch options">
+   <img src="docs/launch-option.gif" width="468" alt="Steam: right-click Deadlock, Properties, General, then type -condebug in the launch options">
 
 3. With Deadlock closed, open the overlay's Settings and click "Install the mod".
 
