@@ -29,6 +29,9 @@ Without the mod, you choose the enemies and tick your purchases by hand.
 
 - The build chosen in the game is followed automatically. Others can be added by ID in Settings.
 - F8 shows or hides both windows (can be changed in Settings). So does its icon next to the clock.
+- To see the game through both windows, lower "Opacity of the overlay" in Settings.
+- To make both windows larger or smaller, use "Size of the overlay" and "Width of the overlay" in Settings. If the overlay no longer fits
+  your screen, it puts the build beside the advice or makes its text smaller.
 - To hear each new advice of the second window (what to do on the map), tick "Read new map advice aloud" in Settings. It uses the voices of Windows.
 - To add the overlay to the Start menu, run `src/create-shortcut.ps1` once.
 - While you aim, clicks go through the overlay. Its buttons work when the game shows the mouse pointer (shop, menus).
