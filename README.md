@@ -29,6 +29,7 @@ Without the mod, you choose the enemies and tick your purchases by hand.
 
 - The build chosen in the game is followed automatically. Others can be added by ID in Settings.
 - F8 shows or hides both windows (can be changed in Settings). So does its icon next to the clock.
+- To hear each new advice of the second window (what to do on the map), tick "Read new map advice aloud" in Settings. It uses the voices of Windows.
 - To add the overlay to the Start menu, run `src/create-shortcut.ps1` once.
 - While you aim, clicks go through the overlay. Its buttons work when the game shows the mouse pointer (shop, menus).
 
@@ -47,12 +48,18 @@ The second window gives one advice at a time, the first that applies:
 1. from 30 min, at least 5 enemies dead, and 2 more than on your team: attack the base;
 2. from 20 min, at least 3 enemies dead, and 2 more than on your team: take the Rejuvenator if the mid boss is there;
 3. at least 2 more allies dead than enemies: play safe;
-4. a rift opens or is open: go there;
-5. at least 3 enemies dead, and 2 more than on your team: take a tower or a Walker;
-6. the urn (every 5 min from 10 min) or the next rift comes soon: push your wave, shop and get ready;
-7. otherwise: farm, the lane wave first.
+4. at least 2 enemies were seen near one of your Walkers in the last 10 s: defend it, or just know about it if you are on the opposite lane;
+5. a rift opens or is open: go there;
+6. from 10 min, a lane is open: push it and attack its Walker (see below);
+7. at least 3 enemies dead, and 2 more than on your team: take a tower or a Walker, or attack the base if none is left;
+8. the urn (every 5 min from 10 min) or the next rift comes soon: push your wave, shop and get ready;
+9. otherwise: farm, the lane wave first.
 
-Before 8 min, dead players come back too fast to matter, so rules 3 and 5 wait. The next rift is estimated from the last one seen.
+Before 8 min, dead players come back too fast to matter, so rules 3 and 7 wait. The next rift is estimated from the last one seen.
+
+A lane is open when its Guardian is down, at least 4 enemies are dead or were seen far away in the last 10 s, and you are near its
+Walker, closer than any enemy seen lately. Only enemies your minimap showed count, where it last showed them. Your troopers cannot be
+read, so the advice tells you to bring your wave first.
 
 These rules are chosen by hand: they are not proven to win more. Fights that start elsewhere on the map are not detected yet.
 
@@ -70,6 +77,7 @@ loads it. "Remove the mod" undoes both. It works with or without Deadlock Mod Ma
 
 - The game's shop updates its cards late. Automatic purchases are read from its list of recent purchases instead.
 - Item and hero names follow the game's language in Steam, read when the overlay starts. Its own texts are in English.
+- The voice reads in English, only the titles, not your death, and not in Street Brawl. Without an English voice in Windows, the accent will be off.
 - The damage you take is known from your first death.
 - Lane advice needs the mod and only follows what players buy more often: it does not prove that the item wins more.
 - An enemy's items are not read: a threat is judged from the hero, souls and kills.
@@ -93,5 +101,5 @@ The code is in `src/`:
 To publish a version, change `VERSION` in `update.py`, then push a tag with the same number, such as `v1.2`: GitHub tests the code,
 builds the exe and creates the release.
 
-Kept on this PC in `local/`, ignored by Git, or in `%LOCALAPPDATA%\DeadlockHelper` with the exe: `settings.json`, `cache.json`, `counters/`, `images/`, `matches/` (your matches, without
-player names) and `errors.log` (unexpected errors).
+Kept on this PC in `local/`, ignored by Git, or in `%LOCALAPPDATA%\DeadlockHelper` with the exe: `settings.json`, `cache.json`, `counters/`, `images/`, `matches/` (your matches, with where
+the minimap last showed the enemies, without player names) and `errors.log` (unexpected errors).

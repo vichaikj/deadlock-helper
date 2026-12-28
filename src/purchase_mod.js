@@ -1,7 +1,7 @@
 "use strict";
 
 // Writes the items YOU own, the damage YOU take, YOUR Street Brawl choices, the top bar (heroes, souls, score, mid boss
-// and clock) and the rift to the console, as the interface already shows them.
+// and clock), the rift and what the minimap shows to the console, as the interface already shows them.
 // Reads nothing hidden and triggers no action.
 (function () {
   var TAG = "[DLH-ITEMS] ";
@@ -275,6 +275,44 @@
     }
   };
 
+  var LANES = ["yellowLane", "blueLane", "greenLane", "purpleLane"];
+  // Without "active", the game's style makes an icon fully transparent: you cannot see it, so it must never be written.
+  var shownIcon = function (icon) { return icon.visible && icon.BHasClass("active") && !icon.BHasClass("hide_button"); };
+  // You, the enemies and the Guardians and Walkers of both teams on the minimap, in % of its size.
+  var reportField = function () {
+    var all = mapIcons("map_button");
+    var icons = all.filter(shownIcon);
+    var width = minimap ? minimap.actuallayoutwidth : 0;
+    var height = minimap ? minimap.actuallayoutheight : 0;
+    var inverted = false; // the game turns the map around for one of the teams
+    for (var p = icons[0]; p && !inverted; p = p.GetParent()) inverted = p.BHasClass("invert_map");
+    var place = function (icon) {
+      var at = [(icon.actualxoffset + icon.actuallayoutwidth / 2) / width, (icon.actualyoffset + icon.actuallayoutheight / 2) / height];
+      return at.every(function (part) { return part >= 0 && part <= 1; }) ? at.map(function (part) {
+        return Math.round(100 * (inverted ? 1 - part : part));
+      }) : null;
+    };
+    var having = function () {
+      var names = Array.prototype.slice.call(arguments);
+      return icons.filter(function (icon) { return names.every(function (name) { return icon.BHasClass(name); }); });
+    };
+    var towers = function (side) {
+      return [1, 2].reduce(function (found, tier) {
+        return found.concat(having("boss", side, "boss_icon_t" + tier).map(function (icon) {
+          return { tier: tier, lane: LANES.filter(function (lane) { return icon.BHasClass(lane); })[0] || null, at: place(icon) };
+        }));
+      }, []);
+    };
+    var me = having("player", "localplayer")[0];
+    var message = { v: 1, me: me ? place(me) : null, enemies: all.filter(function (icon) {
+      return icon.BHasClass("player") && icon.BHasClass("enemy");
+    }).map(function (icon) {
+      // Never give away an enemy your team does not see.
+      return icon.BHasClass("PlayerDead") ? "dead" : shownIcon(icon) ? place(icon) : null;
+    }), towers: towers("enemy"), mine: towers("friend") };
+    $.Msg("[DLH-FIELD] " + JSON.stringify(message)); // even unchanged: its age counts
+  };
+
   // shortcut: temporary probe to detect fights and the end of a rift, read by hand in console.log;
   // remove it once we know what can be read.
   var probed = {};
@@ -301,9 +339,8 @@
     }));
 
     var icons = mapIcons("map_button");
-    // The position of a hidden icon is never written: it could give away an enemy you cannot see.
     var place = function (icon) {
-      if (!icon.visible || icon.BHasClass("hide_button")) return "hidden";
+      if (!shownIcon(icon)) return "hidden";
       var inWindow = icon.GetPositionWithinWindow ? icon.GetPositionWithinWindow() : null;
       return [icon.actualxoffset, icon.actualyoffset].concat(inWindow ? [inWindow.x, inWindow.y] : []).map(Math.round);
     };
@@ -313,16 +350,13 @@
     var isPlayer = function (icon) { return icon.BHasClass("player"); };
     probe("map", { found: !!minimap, icons: icons.length, players: icons.filter(isPlayer).length,
       size: minimap ? [minimap.actuallayoutwidth, minimap.actuallayoutheight] : null });
-    // In two lines, as the game may cut a long one.
-    ["friend", "enemy"].forEach(function (side) {
-      probe(side, { clock: clock, icons: icons.filter(function (icon) { return isPlayer(icon) && icon.BHasClass(side); })
-        .map(describe(["localplayer", "PlayerDead", "lowHealth", "visible", "is_visible", "holding_idol"])) });
-    });
+    probe("friend", { clock: clock, icons: icons.filter(function (icon) { return isPlayer(icon) && icon.BHasClass("friend"); })
+      .map(describe(["localplayer", "PlayerDead", "lowHealth", "visible", "is_visible", "holding_idol"])) });
     probe("objectives", icons.filter(function (icon) {
       return !isPlayer(icon) && ["mid_boss", "capture_point", "idol_spawn", "idol_return_snippet", "rejuv_crystal"]
         .some(function (name) { return icon.BHasClass(name); });
     }).map(describe(["mid_boss", "midboss_spawned", "capture_point", "koth_warning", "active", "visible", "idol_spawn",
-      "idol_return_snippet", "rejuv_crystal", "yellowLane", "blueLane", "greenLane", "purpleLane", "friend", "enemy"])));
+      "idol_return_snippet", "rejuv_crystal", "friend", "enemy"].concat(LANES))));
   };
 
   var ticks = 0;
@@ -337,7 +371,9 @@
         reportDraft(); // even when dead: you choose between two rounds
         if (ticks++ % 2 === 0) reportTeams(); // the clock changes every second: this halves the size of the log
         reportMap();
-        if (ticks % 5 === 0) reportProbe(); // last, so that a failure stops nothing else
+        if (ticks % 2 === 0) reportField();
+        // Last, so that a failure stops nothing else.
+        if (ticks % 5 === 0) reportProbe();
       }
       if (at === "other" && ++foreign > 10) return; // another player's panel: stop
     } catch (error) {
