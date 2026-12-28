@@ -9,6 +9,7 @@ import game_builds
 from data import by_name, plain
 
 LIVE_TIMEOUT = 60  # the mod repeats its lines at least every 20 s
+FIELD_TIMEOUT = 10  # except this one, every 2 s
 
 
 def parse_souls(text):
@@ -34,13 +35,14 @@ def parse_clock(text):
 
 
 class LiveLog:
-    """Follows the [DLH-TEAMS], [DLH-ITEMS], [DLH-DAMAGE], [DLH-DRAFT] and [DLH-MAP] lines of purchase_mod.js in console.log."""
+    """Follows the [DLH-TEAMS], [DLH-ITEMS], [DLH-DAMAGE], [DLH-DRAFT], [DLH-MAP] and [DLH-FIELD] lines of purchase_mod.js in console.log."""
 
     TEAMS_TAG = "[DLH-TEAMS] "
     ITEMS_TAG = "[DLH-ITEMS] "
     DAMAGE_TAG = "[DLH-DAMAGE] "
     DRAFT_TAG = "[DLH-DRAFT] "
     MAP_TAG = "[DLH-MAP] "
+    FIELD_TAG = "[DLH-FIELD] "
 
     def __init__(self, path):
         self.path = Path(path) if path else None
@@ -51,6 +53,8 @@ class LiveLog:
         self.choices = None  # (time, items to choose from) in Street Brawl
         self.map = float("-inf"), {}  # (time, mid boss and rift)
         self.rift_seen = None  # minute the last rift of this match was announced
+        self.field, self.spotted = (float("-inf"), {}), []  # last report; (when, where) each enemy was last seen, or None
+        self.outside = False  # in the lobby or on the end screen, where the mod still reads a clock and players
         self.report = None  # last damage report read
         self.forget_damage()
         self.offset = self._size() or 0
@@ -155,6 +159,29 @@ class LiveLog:
                 self.rift_seen = self.clock / 60
             self.map = now, msg
 
+    def _field_line(self, text, now):
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(msg, dict) and msg.get("v") == 1 and now != float("-inf"):  # already in the log: seen at an unknown time
+            self.field, enemies = (now, msg), msg.get("enemies") or []
+            before = self.spotted if len(self.spotted) == len(enemies) else [None] * len(enemies)
+            self.spotted = [None if e == "dead" else (now, e) if e else old for e, old in zip(enemies, before)]
+
+    def _field(self, now):
+        """What the minimap shows, in % of its size, or None if it is not read any more.
+
+        {"me", "enemies": [{"dead", "at", "age"}], "towers": [{"tier", "lane", "at"}], "mine"}: "at" is where that enemy was
+        last seen, "age" seconds ago, both None if not seen since the last death. "towers" are the enemy's, "mine" your team's.
+        """
+        seen, msg = self.field
+        if now - seen > FIELD_TIMEOUT:
+            return None
+        return {"me": msg.get("me"), "towers": msg.get("towers") or [], "mine": msg.get("mine") or [],
+                "enemies": [{"dead": e == "dead", "at": spot and spot[1], "age": spot and round(now - spot[0])}
+                            for e, spot in zip(msg.get("enemies") or [], self.spotted)]}
+
     def forget_damage(self):
         self.past, self.life = (0, 0), (0, 0)  # (bullet damage, total damage)
         self.stale = self.report  # last report handled: the game keeps showing it, even in the next match
@@ -185,6 +212,12 @@ class LiveLog:
         return self.past[0] + self.life[0], self.past[1] + self.life[1]
 
     def _line(self, line, now):
+        if "[DLH-" not in line:  # written by the game itself
+            if found := re.search(r'\[Client\] Map: "([^"]*)"', line):
+                self.outside = found[1] in ("dl_hideout", "<empty>")  # the lobby, and between two maps
+            elif "OnGameStateChanged: PostGame" in line:
+                self.outside = True
+            return
         start = line.find(self.DAMAGE_TAG)
         if start >= 0:
             return self._damage_line(line[start + len(self.DAMAGE_TAG):])
@@ -194,6 +227,9 @@ class LiveLog:
         start = line.find(self.MAP_TAG)
         if start >= 0:
             return self._map_line(line[start + len(self.MAP_TAG):], now)
+        start = line.find(self.FIELD_TAG)
+        if start >= 0:
+            return self._field_line(line[start + len(self.FIELD_TAG):], now)
         start = line.find(self.ITEMS_TAG)
         if start >= 0:
             return self._items_line(line[start + len(self.ITEMS_TAG):], now)
@@ -209,7 +245,7 @@ class LiveLog:
         clock = parse_clock(msg.get("clock"))
         if clock is not None:
             if self.clock is not None and clock < self.clock - 30:
-                self.sides, self.rift_seen = {}, None  # new match
+                self.sides, self.rift_seen, self.spotted = {}, None, []  # new match
                 self.bags, self.leftover, self.emptied, self.trusted = {}, self.names, False, False
                 self.forget_damage()
             self.clock = clock
@@ -217,10 +253,10 @@ class LiveLog:
         self.last_seen = now
 
     def state(self, now=None, heroes=None):
-        """{"me", "allies", "enemies", "clock", "boss", "rift", "rift_seen"} if a match is in progress and your team is identified.
+        """{"me", "allies", "enemies", "clock", "boss", "rift", "rift_seen", "field"} if a match is in progress and your team is identified.
 
         "boss" is whether the mid boss is there, "rift" is "soon", "open" or None,
-        and "rift_seen" the minute the last one was announced, None if none was.
+        "rift_seen" the minute the last one was announced, None if none was, and "field" is _field().
 
         A player is {"hero", "souls", "kills", "deaths", "assists", "dead", "lane"}, None where unknown, "lane" being whether
         they are on your lane. Names are left out.
@@ -251,7 +287,7 @@ class LiveLog:
             "allies": [player(p) for p in self.sides[mine] if p is not me and hero(p)],
             "enemies": [player(p) for s, ps in self.sides.items() if s != mine for p in ps if hero(p)],
             "clock": self.clock, "boss": bool(field.get("boss")), "rift": field.get("rift"),
-            "rift_seen": self.rift_seen,
+            "rift_seen": self.rift_seen, "field": self._field(now),
         }
 
 

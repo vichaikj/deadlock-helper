@@ -5,6 +5,8 @@ Keeps item images in local/images, and your matches, without player names, in lo
 Does not read game memory and sends no key presses.
 """
 import ctypes
+import functools
+import html
 import logging
 import queue
 import os
@@ -12,6 +14,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from logging.handlers import RotatingFileHandler
@@ -176,6 +179,28 @@ class Tray:
         self.notify(2, self.data)  # NIM_DELETE
 
 
+UNSAID = {"You are dead"}  # advice on the map that is shown but not read aloud
+
+
+@functools.cache
+def windows_voice():
+    """(Windows' speech object, its Speak function). Only for the window's thread, which COM ties it to."""
+    ole32, voice = ctypes.oledll.ole32, ctypes.c_void_p()
+    ole32.CoInitialize(None)
+    ole32.CoCreateInstance(uuid.UUID("96749377-3391-11D2-9EE3-00C04F797396").bytes_le, None, 23,  # SpVoice, CLSCTX_ALL
+                           uuid.UUID("6C44DF74-72B9-4992-A1EC-EF996E0422D4").bytes_le, ctypes.byref(voice))  # ISpVoice
+    return voice, ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_wchar_p, wintypes.DWORD, ctypes.c_void_p)(20, "Speak")
+
+
+def say(text):
+    """Reads it aloud after what is already being said, in English if Windows has such a voice. OSError without voice or sound.
+
+    Does not wait for the end, but the first call takes up to a second.
+    """
+    voice, speak = windows_voice()
+    speak(voice, f'<voice optional="Language=409">{html.escape(text)}</voice>', 1 | 8, None)  # ASYNC | IS_XML
+
+
 class App:
     def __init__(self, tk, ttk):
         self.tk, self.ttk = tk, ttk
@@ -194,6 +219,7 @@ class App:
         self.show_options = self.folded = False
         self.status, self.drawn, self.dialog = "Loading…", None, None
         self.last_hero = self.shown = None  # shown: the item suggested first
+        self.said = None  # last advice on the map read aloud
         self.game_build, self.next_check = None, 0  # (hero, ID) last seen in the game's file
         self.new_version = None  # update.find()
         self.jobs = queue.Queue()
@@ -203,6 +229,7 @@ class App:
 
         self.root = root = tk.Tk()
         self.mod_status = tk.StringVar(root, "Not checked yet" if self.log.path else "Deadlock not found")
+        self.voice = tk.BooleanVar(root, s.get("voice", False))
         root.title("Deadlock Helper")
         root.report_callback_exception = lambda *error: logging.error("Error in the window", exc_info=error)
         self.px = root.winfo_fpixels("1i") / 96
@@ -436,7 +463,7 @@ class App:
             write_json(SETTINGS, {
                 "builds": self.builds, "current": self.current, "enemies": self.enemies,
                 "owned": sorted(self.owned), "clock": self.clock, "key": self.key,
-                "key_code": self.key_code,
+                "key_code": self.key_code, "voice": self.voice.get(),
                 "pos": [self.root.winfo_x(), self.root.winfo_y()],
                 "move_pos": [self.move.winfo_x(), self.move.winfo_y()],
             })
@@ -601,12 +628,24 @@ class App:
                     if (hero, "lane", enemy) not in self.asked:
                         self.asked.add((hero, "lane", enemy))
                         self.run(self.load_lane, hero, enemy)
-        if live:
+        playing = None if self.log.outside else live
+        if playing:
             taken = self.log.taken()
             self.recorder.add({**live, "build": self.current, "owned": sorted(self.owned),
                                "brawl": self.log.draft() is not None, "purchases_read": self.bag is not None, "taken": taken if taken[1] else None}, time.monotonic())
-        self.draw_move(live)
+        self.draw_move(playing)
         self.draw(live)
+        if playing and self.log.draft() is None and self.voice.get():
+            self.say_new(self.move_texts[1]["text"])
+
+    def say_new(self, move):
+        """Reads the advice on the map aloud if it changed. Only its title: the reason is long, and its numbers change all the time."""
+        if move != self.said and move not in UNSAID:
+            self.said = move  # first, so that a failure is not tried again at each tick
+            try:
+                say(move)
+            except OSError:
+                self.set_status("The advice could not be read aloud: check the sound and voices of Windows.")
 
     # -- drawing
 
@@ -616,7 +655,7 @@ class App:
         elif self.log.draft() is not None:
             words = "Street Brawl", "No advice for this mode."
         else:
-            words = next_move(live)
+            words = next_move(live, self.move_texts[1]["text"])
         for label, value in zip(self.move_texts[1:], words):
             if label["text"] != value:
                 label.configure(text=value)
@@ -932,6 +971,8 @@ class App:
                        ).grid(row=row, column=1, sticky="ew", padx=(6, 0), pady=(8 if row == 9 else 2, 0))
         self.mod_result = ttk.Label(d, font=("Segoe UI", 10, "bold"))
         self.mod_result.grid(row=11, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(d, text="Read new map advice aloud", variable=self.voice, command=self.save
+                        ).grid(row=12, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
 
 def first_instance(name="DeadlockHelper"):

@@ -64,10 +64,19 @@ KILLS_TO_END = 5  # dead enemies to go for the base rather than the mid boss, fr
 SHORT_DEATHS = 8  # before, a dead player is back in less than 15 s: too soon to take or lose anything
 BOSS_MINUTE = 20  # before, a tower or a Walker is worth more than the mid boss
 LANE_END = 10
-READY_MINUTES = 1  # to push the wave, shop and walk there
+READY_MINUTES = 1  # to push the wave, shop and walk to the urn
+RIFT_READY = 0.5  # the same for the rift: shorter, as its time is only known within 2 min
 # From the patch notes of 2026-06-30, except the first rift, from guides: .claude/skills/macro-review/macro.md
 FIRST_URN, URN_EVERY = 10, 5
 FIRST_RIFT, RIFT_GAP = (10, 12), (6, 8)  # earliest and latest minute; then the minutes since the previous one
+# shortcut: guesses, in % of the minimap, seconds and players; tune them on recorded matches, which keep "field".
+FAR = 35  # from a Walker, an enemy this far comes too late to defend it
+TOO_FAR = 50  # from a Walker, you would arrive too late to attack or defend it
+HEARD = 65  # from your Walker, you are still told that it is attacked: the side lanes are about 55 apart
+NEAR, ATTACKERS = 18, 2  # this many enemies this close to your Walker attack it, or are about to
+JUST_SEEN = 10  # an enemy seen longer ago may be anywhere
+MAYBE_THERE = 30  # but one last seen near the Walker may still be there, standing still
+AWAY = 4  # enemies dead or just seen far away, the others being unknown
 LATE_MINUTE = 30  # stage() from which T4 items are usually bought
 
 
@@ -107,11 +116,54 @@ def stage(match):
 def rift_expected(minute, last):
     """Whether the next rift may open soon. last: the minute the previous one was announced, None if it was not seen."""
     start, end = FIRST_RIFT if last is None else (last + gap for gap in RIFT_GAP)
-    return start - READY_MINUTES <= minute < end
+    return start - RIFT_READY <= minute < end
 
 
-def next_move(match):
-    """What to do now on the map, as (advice, reason). match: LiveLog.state()."""
+def exposed(towers):
+    """[(place, side of the minimap)] of the Walkers whose Guardian is down. towers: "towers" or "mine" of LiveLog.state()["field"]."""
+    guarded = {t["lane"] for t in towers if t["tier"] == 1}
+    return [(t["at"], "left" if t["at"][0] < 38 else "right" if t["at"][0] > 62 else "middle")
+            for t in towers if t["tier"] == 2 and t["at"] and t["lane"] and t["lane"] not in guarded]
+
+
+def threatened(field, shown=None):
+    """(advice, enemies near it, whether you can arrive in time) for your attacked Walker, None without one. field, shown: see open_lane().
+
+    A Walker you can reach goes first, then the one with the most enemies around it.
+    """
+    if not field or not field["me"]:
+        return None
+    found = []
+    for walker, side in exposed(field["mine"]):
+        near = sum(not e["dead"] and bool(e["at"]) and e["age"] <= JUST_SEEN and math.dist(e["at"], walker) <= NEAR for e in field["enemies"])
+        advice = f"Defend the {side} Walker"
+        mine = math.dist(field["me"], walker)
+        if near >= ATTACKERS - (advice == shown) and mine <= HEARD:
+            found.append((mine <= TOO_FAR, near, advice))
+    return max(found)[::-1] if found else None
+
+
+def open_lane(field, shown=None):
+    """(advice, enemies away) for the nearest lane where a Walker can be attacked, None without one. field: LiveLog.state()["field"].
+
+    shown: the current advice. If it is that lane, one enemy fewer is enough, so that the advice does not flicker.
+    """
+    if not field or not field["me"]:
+        return None
+    found = []
+    for walker, side in exposed(field["towers"]):
+        spots = [(math.dist(e["at"], walker), e["age"]) for e in field["enemies"] if not e["dead"] and e["at"]]
+        away = sum(e["dead"] for e in field["enemies"]) + sum(d > FAR and age <= JUST_SEEN for d, age in spots)
+        mine = math.dist(field["me"], walker)
+        advice = f"Push the {side} lane"
+        if (away >= AWAY - (advice == shown) and all(d > max(FAR, mine) for d, age in spots if age <= MAYBE_THERE)
+                and mine <= TOO_FAR):
+            found.append((mine, advice, away))
+    return min(found)[1:] if found else None
+
+
+def next_move(match, shown=None):
+    """What to do now on the map, as (advice, reason). match: LiveLog.state(). shown: the current advice."""
     minute = None if match["clock"] is None else match["clock"] / 60
     if match["me"]["dead"] and minute != 0:  # while loading, players are read as dead
         return "You are dead", "Choose your next item."
@@ -126,13 +178,29 @@ def next_move(match):
         return "Take the Rejuvenator", f"{down} enemies are dead, few can stop you: kill the mid boss together, then punch its 3 crystals."
     if lost - down >= DEATHS_APART:
         return "Play safe", f"{lost} allies are dead, you would fight outnumbered: clear the waves near your towers until they are back."
+    attack = threatened(match["field"], shown)
+    if attack and not attack[2]:
+        return attack[0], (f"{attack[1]} enemies were just seen near it, but you may arrive too late. Warn your team. "
+                           "If nobody can go, take something on your side of the map.")
+    if attack:
+        return attack[0], (f"{attack[1]} enemies were just seen near it. Go there with your team and clear their wave: "
+                           "without troopers, they hurt it much less. Do not fight alone.")
     if match["rift"] == "open":
         return "Go to the rift", "Open now, see your minimap: capture it together, then follow its troopers to the enemy tower."
     if match["rift"]:
         return "Go to the rift", "It opens in a few seconds, see your minimap: be there with your team."
+    lane = open_lane(match["field"], shown) if minute is not None and minute >= LANE_END else None
+    if lane:
+        return lane[0], (f"{lane[1]} enemies are dead or were just seen far away. Bring your wave to the Walker, then attack it with "
+                         "your troopers. Leave if enemies come.")
     if ahead:
-        return "Take a tower", (f"{down} enemies are dead, few can defend: push a lane together, with your troopers. "
-                                "A Walker gives everyone an item slot.")
+        field = match["field"]
+        left = {t["tier"] for t in field["towers"]} if field and field["me"] else {1, 2}  # Guardians and Walkers, both if unknown
+        if not left:
+            return "Attack the base", (f"{down} enemies are dead, few can defend, and their Walkers are all down: push together with your "
+                                       "troopers. Back out when they return.")
+        return "Take a tower" if 1 in left else "Take a Walker", (
+            f"{down} enemies are dead, few can defend: push a lane together, with your troopers. A Walker gives everyone an item slot.")
     if minute is not None:
         urn = math.ceil(minute / URN_EVERY) * URN_EVERY
         if urn >= FIRST_URN and 0 < urn - minute <= READY_MINUTES:

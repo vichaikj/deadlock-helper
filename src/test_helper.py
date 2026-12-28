@@ -90,6 +90,32 @@ class LogTest(unittest.TestCase):
                                        "lane": False})
         self.assertNotIn("Secret", repr(state))
 
+    def test_the_lobby_and_the_end_screen_are_outside_a_match(self):
+        outside = []
+        for text in ('Map: "start"', "OnGameStateChanged: GameInProgress (7)", "OnGameStateChanged: PostGame (8)", 'Map: "<empty>"',
+                     'Map: "dl_hideout"', "OnGameStateChanged: GameInProgress (7)", 'Map: "start"'):
+            self.add(f"12/28 22:12:06 {'[Client] ' if 'Map' in text else ''}{text}\n")
+            outside.append(self.log.outside)
+        self.assertEqual(outside, [False, False, True, True, True, True, False])
+
+    def test_enemies_are_kept_where_they_were_last_seen(self):
+        say = lambda *enemies, **more: "x [DLH-FIELD] " + json.dumps({"v": 1, "me": [1, 2], "enemies": enemies, **more}) + "\n"
+        spots = lambda now: [(e["dead"], e["at"], e["age"]) for e in self.log.state(now)["field"]["enemies"]]
+        self.add(line("friendly", [player(14, me=True)]))
+        self.assertIsNone(self.log.state(0)["field"])
+        self.log._line(say([10, 20], None), float("-inf"))  # the overlay starts during a match
+        self.add(say(None, None), 0)
+        self.assertEqual(spots(0), [(False, None, None)] * 2)
+        self.add(say([10, 20], None) + "[DLH-FIELD] {oops\n[DLH-FIELD] []\n", 0)
+        self.add(say(None, None), 8)
+        self.assertEqual(spots(9), [(False, [10, 20], 9), (False, None, None)])
+        self.add(say("dead", [5, 5]), 10)
+        self.add(say(None, None), 12)
+        self.assertEqual(spots(12), [(False, None, None), (False, [5, 5], 2)])  # respawned: not seen since
+        self.add(say(None, None, None), 14)  # another list: nobody can be matched
+        self.assertEqual(spots(14), [(False, None, None)] * 3)
+        self.assertIsNone(self.log.state(25)["field"])
+
     def test_enemies_on_your_lane(self):
         self.add(line("friendly", [{**player(14, me=True), "lane": 4}])
                  + line("enemy", [{**player(10), "lane": 4}, {**player(11), "lane": 1}, {**player(12), "near": True}, player(13)]))
@@ -566,6 +592,7 @@ class ErrorTest(unittest.TestCase):
         self.app = a = h.App.__new__(h.App)  # no window
         a.root, a.move, a.tray, a.jobs = mock.Mock(), mock.Mock(), mock.Mock(), h.queue.Queue()
         a.builds, a.current, a.enemies, a.owned, a.clock, a.key, a.key_code = {}, None, [], set(), None, "F8", 0x77
+        a.voice = mock.Mock()
 
     def test_quits_even_if_settings_cannot_be_saved(self):
         with mock.patch.object(h, "write_json", side_effect=PermissionError):
@@ -577,6 +604,31 @@ class ErrorTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.app.tick()
         self.app.root.after.assert_called_once_with(100, self.app.tick)
+
+
+class VoiceTest(unittest.TestCase):
+    def setUp(self):
+        self.app = a = h.App.__new__(h.App)  # no window
+        a.said, a.status = None, ""
+
+    def test_only_new_advice_is_said(self):
+        with mock.patch.object(h, "say") as say:
+            for move in ("Farm", "Farm", "Play safe", "Farm"):
+                self.app.say_new(move)
+        self.assertEqual([c.args[0] for c in say.call_args_list], ["Farm", "Play safe", "Farm"])
+
+    def test_your_death_is_not_said_nor_the_same_advice_after_it(self):
+        with mock.patch.object(h, "say") as say:
+            for move in ("Farm", advice.next_move({"me": {"dead": True}, "clock": 600})[0], "Farm", "Play safe"):
+                self.app.say_new(move)
+        self.assertEqual([c.args[0] for c in say.call_args_list], ["Farm", "Play safe"])
+
+    def test_a_pc_without_sound_is_not_asked_again_at_each_tick(self):
+        with mock.patch.object(h, "say", side_effect=OSError) as say:
+            self.app.say_new("Farm")
+            self.app.say_new("Farm")
+        self.assertEqual(say.call_count, 1)
+        self.assertIn("could not be read aloud", self.app.status)
 
 
 class LoadingTest(unittest.TestCase):
@@ -1052,10 +1104,10 @@ class OrderTest(unittest.TestCase):
 
 
 class MoveTest(unittest.TestCase):
-    def move(self, enemies=0, allies=0, me=False, boss=True, rift=None, minute=23, seen=None):
+    def move(self, enemies=0, allies=0, me=False, boss=True, rift=None, minute=23, seen=None, field=None, shown=None):
         team = lambda dead, size: [{"dead": n < dead} for n in range(size)]
         return advice.next_move({"me": {"dead": me}, "enemies": team(enemies, 6), "allies": team(allies, 5), "boss": boss, "rift": rift,
-                                 "clock": None if minute is None else minute * 60, "rift_seen": seen})[0]
+                                 "clock": None if minute is None else minute * 60, "rift_seen": seen, "field": field}, shown)[0]
 
     def test_the_most_urgent_comes_first(self):
         self.assertEqual(self.move(), "Farm")
@@ -1094,11 +1146,68 @@ class MoveTest(unittest.TestCase):
     def test_get_ready_for_the_rift(self):
         ready = lambda seen, *minutes: [m for m in minutes if self.move(minute=m, seen=seen) == "Get ready for the rift"]
         self.assertEqual(ready(None, 8.5, 10, 11.9, 12, 13), [10, 11.9])  # never seen: no guess after the first one
-        self.assertEqual(ready(11, 11.5, 15.9, 16, 18.9, 19), [16, 18.9])
+        self.assertEqual(ready(11, 11.5, 16, 16.4, 16.5, 18.9, 19), [16.5, 18.9])
 
     def test_unknown_deaths_do_not_count(self):
         self.assertEqual(self.move(), advice.next_move({"me": {"dead": None}, "enemies": [{"dead": None}] * 6, "allies": [], "boss": True,
-                                                        "rift": None, "clock": None, "rift_seen": None})[0])
+                                                        "rift": None, "clock": None, "rift_seen": None, "field": None})[0])
+
+    def lane(self, enemies=((20, 30, 2),) * 3 + ((25, 70, 2),), dead=0, me=(60, 60), guardian=False, **more):
+        """A Walker on the right, enemies as (x, y, seconds since seen), the others never seen."""
+        spots = [{"dead": False, "at": e[:2], "age": e[2]} for e in enemies] + [{"dead": True, "at": None, "age": None}] * dead
+        towers = [{"tier": 2, "lane": "greenLane", "at": [75, 25]}] + [{"tier": 1, "lane": "greenLane", "at": [75, 40]}] * guardian
+        unseen = [{"dead": False, "at": None, "age": None}] * (6 - len(spots))
+        return self.move(field={"me": me, "enemies": spots + unseen, "towers": towers, "mine": []}, **more)
+
+    def test_push_a_lane_while_its_defenders_are_far_away(self):
+        push = "Push the right lane"
+        self.assertEqual(self.lane(), push)
+        self.assertEqual(self.lane(enemies=((20, 30, 2),) * 2, dead=2), push)
+        self.assertEqual(self.lane(allies=2), "Play safe")
+        for why, case in {"three enemies unknown": {"enemies": ((20, 30, 2),) * 3}, "seen too long ago": {"enemies": ((20, 30, 11),) * 4},
+                          "one may still be there": {"enemies": ((20, 30, 2),) * 4 + ((70, 30, 25),)},
+                          "they are closer than you": {"me": (75, 64), "enemies": ((75, 61, 2),) * 4}, "you are too far": {"me": (75, 76)},
+                          "its Guardian is up": {"guardian": True}, "you are not on the map": {"me": None}}.items():
+            self.assertEqual(self.lane(**case), "Farm", why)
+        self.assertEqual(self.lane(minute=9.5, seen=0), "Get ready for the urn")
+
+    def defend(self, *enemies, me=(50, 60), guardian=False, **more):
+        """Your Walker on the left, enemies as (x, y, seconds since seen)."""
+        mine = [{"tier": 2, "lane": "yellowLane", "at": [20, 72]}] + [{"tier": 1, "lane": "yellowLane", "at": [20, 60]}] * guardian
+        spots = [{"dead": False, "at": e[:2], "age": e[2]} for e in enemies]
+        return self.move(field={"me": me, "enemies": spots, "towers": [], "mine": mine}, **more)
+
+    def test_defend_a_walker_with_enemies_near_it(self):
+        near, defend = (22, 62, 3), "Defend the left Walker"
+        self.assertEqual(self.defend(near, near), defend)
+        self.assertEqual(self.defend(near, near, rift="open"), defend)
+        self.assertEqual(self.defend(near, near, allies=2), "Play safe")
+        self.assertEqual(self.defend(near), "Farm")
+        self.assertEqual(self.defend(near, shown=defend), defend)  # does not flicker
+        self.assertEqual(self.defend((22, 62, 11), near), "Farm")  # may have left
+        self.assertEqual(self.defend((22, 40, 1), near), "Farm")
+        self.assertEqual(self.defend(near, near, guardian=True), "Farm")
+        self.assertEqual(self.defend(near, near, me=(75, 73)), defend)  # from the opposite lane, to know it
+        self.assertEqual(self.defend(near, near, me=(80, 20)), "Farm")  # too far even to be told
+
+    def test_a_far_walker_is_announced_without_sending_you_there(self):
+        far, close = [20, 72], [75, 73]
+        field = {"me": (75, 73), "towers": [], "mine": [{"tier": 2, "lane": "yellowLane", "at": far}, {"tier": 2, "lane": "purpleLane", "at": close}],
+                 "enemies": [{"dead": False, "at": far, "age": 1}] * 3}
+        self.assertEqual(advice.threatened(field), ("Defend the left Walker", 3, False))
+        field["enemies"] = field["enemies"] + [{"dead": False, "at": close, "age": 1}] * 2
+        self.assertEqual(advice.threatened(field), ("Defend the right Walker", 2, True))  # the one you can reach first
+
+    def test_no_tower_is_advised_once_they_are_all_down(self):
+        ahead = lambda *tiers, me=(50, 50): self.move(enemies=3, boss=False, field={
+            "me": me, "enemies": [], "mine": [], "towers": [{"tier": t, "lane": "blueLane", "at": [56, 34]} for t in tiers]})
+        self.assertEqual([ahead(1, 2), ahead(2), ahead()], ["Take a tower", "Take a Walker", "Attack the base"])
+        self.assertEqual(ahead(me=None), "Take a tower")  # the minimap is not read
+
+    def test_a_lane_already_advised_does_not_flicker(self):
+        three = ((20, 30, 2),) * 3
+        self.assertEqual(self.lane(enemies=three, shown="Push the right lane"), "Push the right lane")
+        self.assertEqual(self.lane(enemies=three, shown="Push the left lane"), "Farm")
 
 
 class SurviveTest(unittest.TestCase):

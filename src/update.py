@@ -16,7 +16,7 @@ from pathlib import Path
 
 from data import LOCAL, download
 
-VERSION = "1.2.2"  # the release's tag is the same with a "v" in front: release.yml checks it
+VERSION = "1.3"  # the release's tag is the same with a "v" in front: release.yml checks it
 LATEST = "https://api.github.com/repos/vichaikj/deadlock-helper/releases/latest"
 FILES = "https://github.com/vichaikj/deadlock-helper/releases/download/"
 EXE = "DeadlockHelper.exe"
