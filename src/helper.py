@@ -35,6 +35,9 @@ BG, CARD, RAISED, FG, DIM, ACCENT = "#15171c", "#20242c", "#363d4a", "#ece7dc", 
 SLOT = {"weapon": "#e39a4b", "vitality": "#7fc95f", "spirit": "#b78af0"}
 # Windows key codes of the names that older settings saved without a code.
 KEYS = {"None": None, "F6": 0x75, "F8": 0x77, "F9": 0x78, "F10": 0x79, "F11": 0x7A, "Insert": 0x2D, "End": 0x23}
+# (zoom, build beside the advice?), tried in this order until the overlay fits: smaller text would be hard to read in one column.
+LAYOUTS = [(1, False), (.9, False), (.8, False), (.7, False), (1, True), (.9, True), (.8, True), (.7, True), (.6, True), (.5, True), (.4, True),
+           (.3, True), (.25, True)]
 MODIFIERS = {0x10, 0x11, 0x12, 0x5B, 0x5C}  # Shift, Ctrl, Alt, Windows: not usable alone
 
 
@@ -62,6 +65,37 @@ def cursor_shown():
     found = ctypes.windll.user32.GetCursorInfo(ctypes.byref(info))
     # A game can also hide the pointer by setting no cursor, which leaves the flag on.
     return bool(found and info.flags & 1 and info.cursor)  # CURSOR_SHOWING
+
+
+class MonitorInfo(ctypes.Structure):
+    """MONITORINFO"""
+    _fields_ = [("size", wintypes.DWORD), ("screen", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+
+def work_area(x, y):
+    """(left, top, right, bottom) of the screen nearest to a window placed there, without the taskbar."""
+    user32, info = ctypes.windll.user32, MonitorInfo(size=ctypes.sizeof(MonitorInfo))
+    user32.MonitorFromPoint.restype = ctypes.c_void_p
+    screen = user32.MonitorFromPoint(wintypes.POINT(x + 50, y + 20), 2)  # MONITOR_DEFAULTTONEAREST
+    user32.GetMonitorInfoW(ctypes.c_void_p(screen), ctypes.byref(info))
+    return info.work.left, info.work.top, info.work.right, info.work.bottom
+
+
+def inside(x, y, width, height, area):
+    """The position nearest to x, y where the window does not leave the area. Its top left corner, with the title, comes first."""
+    left, top, right, bottom = area
+    return max(left, min(x, right - width)), max(top, min(y, bottom - height))
+
+
+def aside(spot, other, area):
+    """The position of a window (x, y, width, height) next to the other one if it would cover it."""
+    x, y, width, height = spot
+    left, top, wide, high = other
+    if x >= left + wide or left >= x + width or y >= top + high or top >= y + height:
+        return x, y
+    if left + wide + width <= area[2]:
+        return left + wide, y
+    return (left - width if left - width >= area[0] else area[2] - width), y  # no room on either side: cover it rather than leave the screen
 
 
 class Hotkey:
@@ -232,29 +266,32 @@ class App:
         self.voice = tk.BooleanVar(root, s.get("voice", False))
         root.title("Deadlock Helper")
         root.report_callback_exception = lambda *error: logging.error("Error in the window", exc_info=error)
-        self.px = root.winfo_fpixels("1i") / 96
+        self.dpi, self.zoom = root.winfo_fpixels("1i") / 96, 1
+        self.dragging = False
         root.overrideredirect(True)
-        root.attributes("-topmost", True, "-alpha", 0.97)
+        root.attributes("-topmost", True)
         root.configure(bg=BG)
-        x, y = self.place(root, s.get("pos", [40, 160]), [40, 160])
+        # Where you put the windows: they are drawn elsewhere only while they would leave the screen.
+        x, y = self.on_screen(s.get("pos", [40, 160]), [40, 160])
+        self.at = {root: (x, y)}
         self.frame = tk.Frame(root, bg=BG, padx=10, pady=8)
         self.frame.pack()
         self.move = tk.Toplevel(root)
         self.move.overrideredirect(True)
-        self.move.attributes("-topmost", True, "-alpha", 0.97)
-        self.place(self.move, s.get("move_pos", [x, y - int(110 * self.px)]), [40, 40])
+        self.move.attributes("-topmost", True)
+        self.set_opacity(s.get("opacity", 97))
+        self.at[self.move] = self.on_screen(s.get("move_pos", [x, y - int(110 * self.dpi)]), [40, 40])
         card = tk.Frame(self.move, bg=CARD, padx=10, pady=6)
         card.pack()
-        self.move_texts = [tk.Label(card, text=value, fg=color, bg=CARD, justify="left", anchor="w", font=("Segoe UI", size, weight),
-                                    wraplength=int(300 * self.px))
-                           for value, color, size, weight in (("WHAT TO DO NOW", DIM, 8, "normal"), ("", ACCENT, 13, "bold"),
-                                                              ("", FG, 9, "normal"))]
+        self.move_texts = [tk.Label(card, text=value, fg=color, bg=CARD, justify="left", anchor="w")
+                           for value, color in (("WHAT TO DO NOW", DIM), ("", ACCENT), ("", FG))]
         for label in self.move_texts:
             label.pack(fill="x")
-        tk.Frame(card, bg=CARD, width=int(300 * self.px), height=1).pack()
+        self.move_line = tk.Frame(card, bg=CARD, height=1)  # keeps the width whatever the text
+        self.move_line.pack()
         for w in (card, *self.move_texts):
             self.make_handle(w)
-        root.update_idletasks()
+        self.resize(s.get("size", 100), s.get("width", 100))
         self.no_activate()
         self.visible = True
         self.hotkey = Hotkey(lambda: self.jobs.put(self.flip_visible))
@@ -268,12 +305,50 @@ class App:
         self.check_mod()
         self.tick()
 
-    def place(self, window, wanted, fallback):
+    def on_screen(self, wanted, fallback):
         x, y = wanted
-        if not ctypes.windll.user32.MonitorFromPoint(wintypes.POINT(x + 50, y + 20), 0):
-            x, y = fallback  # its screen is no longer there
+        there = ctypes.windll.user32.MonitorFromPoint(wintypes.POINT(x + 50, y + 20), 0)
+        return (x, y) if there else tuple(fallback)  # its screen is no longer there
+
+    def spot(self, window):
+        """(x, y, width, height) that keeps it inside the screen."""
+        window.update_idletasks()  # for its size
+        size = window.winfo_reqwidth(), window.winfo_reqheight()
+        return *inside(*self.at[window], *size, work_area(*self.at[window])), *size
+
+    def place(self, window):
+        x, y, *_ = spot = self.spot(window)
+        if window is self.move:
+            main = self.spot(self.root)
+            # The overlay had to leave its place, or the windows no longer have the size they were placed for.
+            if main[:2] != tuple(self.at[self.root]) or (self.size, self.width) != (100, 100):
+                x, y = aside(spot, main, work_area(*self.at[window]))
         window.geometry(f"+{x}+{y}")
-        return x, y
+
+    def set_opacity(self, percent):
+        self.opacity = round(float(percent))  # the slider gives text
+        for window in (self.root, self.move):
+            window.attributes("-alpha", self.opacity / 100)
+
+    def resize(self, size, width):
+        """In percent, by steps of 5: each new size draws everything again and loads its own images."""
+        self.size, self.width = (5 * round(float(value) / 5) for value in (size, width))  # the sliders give text
+        self.px = self.dpi * self.size / 100
+        self.fit = LAYOUTS[0], None, None  # last layout, its height and the room it had
+        wide = self.wide(1)
+        for label, points, weight in zip(self.move_texts, (8, 13, 9), ("normal", "bold", "normal")):
+            label.configure(font=self.font(points, weight, 1), wraplength=wide)
+        self.move_line.configure(width=wide)
+        self.place(self.root)
+        self.place(self.move)
+
+    def wide(self, zoom):
+        """Width of the text, in pixels."""
+        return int(3 * self.width * self.px * zoom)
+
+    def font(self, size, weight="normal", zoom=None):
+        """In pixels: Tk would keep the old size of a font given in points."""
+        return "Segoe UI", -round(size * 96 / 72 * self.px * (zoom or self.zoom)), weight
 
     def no_activate(self):
         """Clicking the overlay does not take the keyboard away from the game."""
@@ -295,6 +370,7 @@ class App:
 
     def flip_visible(self):
         self.visible = not self.visible
+        self.dragging = False  # a hidden window does not hear the button go up
         # ShowWindow rather than deiconify: showing again must not take the keyboard away from the game.
         for hwnd in self.hwnds:
             ctypes.windll.user32.ShowWindow(hwnd, 4 if self.visible else 0)  # SHOWNOACTIVATE / HIDE
@@ -428,12 +504,13 @@ class App:
 
     def icon(self, item_id, size):
         """Scaled-down item image, or "" if it is missing: Tk then shows only the text."""
+        size = round(size * self.px * self.zoom)
         if (item_id, size) not in self.icons:
             try:
                 full = self.tk.PhotoImage(master=self.root, file=IMAGES / f"{item_id}.png")
             except self.tk.TclError:
                 return ""
-            self.icons[item_id, size] = full.subsample(max(1, round(full.width() / (size * self.px))))
+            self.icons[item_id, size] = full.subsample(max(1, round(full.width() / size)))
         return self.icons[item_id, size]
 
     def add_build(self, text):
@@ -463,9 +540,9 @@ class App:
             write_json(SETTINGS, {
                 "builds": self.builds, "current": self.current, "enemies": self.enemies,
                 "owned": sorted(self.owned), "clock": self.clock, "key": self.key,
-                "key_code": self.key_code, "voice": self.voice.get(),
-                "pos": [self.root.winfo_x(), self.root.winfo_y()],
-                "move_pos": [self.move.winfo_x(), self.move.winfo_y()],
+                "key_code": self.key_code, "voice": self.voice.get(), "opacity": self.opacity,
+                "size": self.size, "width": self.width,
+                "pos": self.at[self.root], "move_pos": self.at[self.move],
             })
         except OSError:  # locked or full disk: the overlay must still run, and quit
             self.set_status("Settings could not be saved.")
@@ -634,7 +711,8 @@ class App:
             self.recorder.add({**live, "build": self.current, "owned": sorted(self.owned),
                                "brawl": self.log.draft() is not None, "purchases_read": self.bag is not None, "taken": taken if taken[1] else None}, time.monotonic())
         self.draw_move(playing)
-        self.draw(live)
+        if not self.dragging:  # drawing again would destroy the title being dragged
+            self.draw(live)
         if playing and self.log.draft() is None and self.voice.get():
             self.say_new(self.move_texts[1]["text"])
 
@@ -656,9 +734,11 @@ class App:
             words = "Street Brawl", "No advice for this mode."
         else:
             words = next_move(live, self.move_texts[1]["text"])
-        for label, value in zip(self.move_texts[1:], words):
-            if label["text"] != value:
-                label.configure(text=value)
+        changed = [(label, value) for label, value in zip(self.move_texts[1:], words) if label["text"] != value]
+        for label, value in changed:
+            label.configure(text=value)
+        if changed and not self.dragging:
+            self.place(self.move)
 
     def setup(self):
         """What is left to do before the overlay can follow a match, in words."""
@@ -686,7 +766,8 @@ class App:
         draft = self.log.draft()
         taken = self.log.taken()
         share = f"{taken[0] / taken[1]:.0%} bullet, {1 - taken[0] / taken[1]:.0%} spirit" if taken[1] else ""
-        key = repr((me, draft, bool(live), enemies, now and int(now), minute, rivals, sorted(held), self.current, sorted(self.owned), share, taken[1] // 500,
+        area = work_area(*self.at[self.root])
+        key = repr((area, self.at, self.size, self.width, me, draft, bool(live), enemies, now and int(now), minute, rivals, sorted(held), self.current, sorted(self.owned), share, taken[1] // 500,
                     self.show_options, self.folded, self.status, self.key, self.key_error, len(self.items),
                     self.bag is None, self.log.unread + self.purchases.unknown, self.mod_status.get(), setup, self.new_version,
                     self.builds.get(self.current), self.images_ready,
@@ -694,20 +775,52 @@ class App:
         if key == self.drawn:
             return
         self.drawn = key
-        for w in self.frame.winfo_children():
-            w.destroy()
-        tk, f = self.tk, self.frame
-        wrap = int(300 * self.px)
+        # Down to the bottom of the screen, but a window placed low moves up rather than becoming tiny.
+        full = area[3] - area[1]
+        room = max(area[3] - self.at[self.root][1], full * 3 // 4)
+        # A size you chose is kept as long as possible: the build goes beside the advice before the text shrinks.
+        layouts = LAYOUTS if self.size == 100 else sorted(LAYOUTS, key=lambda layout: (-layout[0], layout[1]))
+        old, least = self.frame, {}  # beside -> about the height at zoom 1
+        try:
+            for n, (zoom, beside) in enumerate([self.fit[0], *layouts]):  # first as before: most redraws only change a number
+                limit = full if beside and self.px * zoom < .8 else room  # rather move up than be hard to read
+                if least.get(beside, 0) * zoom > limit and (zoom, beside) != LAYOUTS[-1]:
+                    continue  # drawing takes time: skip what cannot fit
+                self.zoom = zoom
+                if self.frame is not old:
+                    self.frame.destroy()
+                self.frame = self.tk.Frame(self.root, bg=BG, padx=10, pady=8)  # shown once it fits, so that the tries are not seen
+                self.paint(beside, live, enemies, me, setup, now, minute, rivals, held, draft, taken, share)
+                self.root.update_idletasks()
+                height = self.frame.winfo_reqheight()
+                fits = height <= limit and self.frame.winfo_reqwidth() <= area[2] - area[0]
+                if fits and (n or zoom == 1 and not beside) or not n and self.fit[1:] == (height, room):
+                    break
+                if n:
+                    least[beside] = height / zoom
+            self.fit = (zoom, beside), height, room
+        finally:  # after an error, the old window must not stay above the next ones
+            old.destroy()
+            self.frame.pack()
+        self.place(self.root)
+        self.place(self.move)
+
+    def paint(self, beside, live, enemies, me, setup, now, minute, rivals, held, draft, taken, share):
+        """Fills the frame at the current zoom, with the build under the advice or beside it."""
+        tk = self.tk
+        f = tk.Frame(self.frame, bg=BG)
+        f.pack(side="left", anchor="n")
+        wrap = self.wide(self.zoom)
 
         def text(parent, value, color=FG, size=9, bold=False, **pack):
             label = tk.Label(parent, text=value, fg=color, bg=parent["bg"], justify="left", anchor="w",
-                             wraplength=wrap, font=("Segoe UI", size, "bold" if bold else "normal"))
+                             wraplength=wrap, font=self.font(size, "bold" if bold else "normal"))
             label.pack(**{"anchor": "w", "fill": "x", **pack})
             return label
 
         def button(parent, value, command, side="right"):
             tk.Button(parent, text=value, command=command, bg=RAISED, fg=FG, activebackground=ACCENT, relief="flat",
-                      bd=0, padx=7, pady=2, takefocus=0, font=("Segoe UI", 9)).pack(side=side, padx=(4, 0))
+                      bd=0, padx=7, pady=2, takefocus=0, font=self.font(9)).pack(side=side, padx=(4, 0))
 
         bar = tk.Frame(f, bg=BG, width=wrap)
         bar.pack(fill="x")
@@ -737,7 +850,7 @@ class App:
         if self.status:
             text(f, self.status, DIM)
         if draft is not None and self.items:
-            return self.draw_draft(text, draft, enemies, self.hero(live, True))
+            return self.draw_draft(f, text, draft, enemies, self.hero(live, True))
         build = self.builds.get(self.current)
         if not build or not self.items:
             return
@@ -818,6 +931,9 @@ class App:
             if not then and not late:
                 text(card, "Nothing else stands out: follow your build.")
 
+        if beside:
+            f = tk.Frame(self.frame, bg=BG)
+            f.pack(side="left", anchor="n", padx=(10, 0))
         hero = self.heroes.get(build["hero"], {}).get("name", "?")
         text(f, f"{hero} · {build['name']}", ACCENT, 9, True, pady=(6, 0))
         if me and me != build["hero"]:
@@ -835,7 +951,7 @@ class App:
                 tk.Button(grid, text=(" ✓ " if has else " ○ ") + item["name"], anchor="w",
                           image=self.icon(m["id"], 22), compound="left", relief="flat", bd=0, bg=BG,
                           fg=DIM if has else SLOT.get(item["slot"], FG), activebackground=CARD, activeforeground=FG,
-                          takefocus=0, pady=0, font=("Segoe UI", 9),
+                          takefocus=0, pady=0, font=self.font(9),
                           command=lambda i=m["id"]: self.toggle(i)).grid(row=n // 2, column=n % 2, sticky="ew")
         row = tk.Frame(f, bg=BG)
         row.pack(fill="x", pady=(6, 0))
@@ -853,9 +969,9 @@ class App:
         if self.key_code and not self.key_error:
             text(f, f"{self.key}: show or hide", DIM, 8)
 
-    def draw_draft(self, text, draft, enemies, hero):
+    def draw_draft(self, f, text, draft, enemies, hero):
         """Street Brawl: there is no shop, so the choices replace the build."""
-        card = self.tk.Frame(self.frame, bg=CARD, padx=8, pady=6)
+        card = self.tk.Frame(f, bg=CARD, padx=8, pady=6)
         card.pack(fill="x", pady=(6, 0))
         text(card, f"STREET BRAWL · {self.heroes.get(hero, {}).get('name', '?')}", DIM, 8)
         stats = self.matchups.get((hero, True)), self.matchups.get((None, True))
@@ -884,14 +1000,21 @@ class App:
         """Its window can be moved by dragging it."""
         widget.bind("<ButtonPress-1>", self.grab)
         widget.bind("<B1-Motion>", self.drag)
-        widget.bind("<ButtonRelease-1>", lambda e: self.save())
+        widget.bind("<ButtonRelease-1>", self.drop)
 
     def grab(self, e):
         window = e.widget.winfo_toplevel()
-        self.origin = e.x_root - window.winfo_x(), e.y_root - window.winfo_y()
+        self.origin, self.dragging = (e.x_root - window.winfo_x(), e.y_root - window.winfo_y()), True
 
     def drag(self, e):
-        e.widget.winfo_toplevel().geometry(f"+{e.x_root - self.origin[0]}+{e.y_root - self.origin[1]}")
+        window = e.widget.winfo_toplevel()
+        self.at[window] = x, y = e.x_root - self.origin[0], e.y_root - self.origin[1]
+        window.geometry(f"+{x}+{y}")
+
+    def drop(self, e):
+        self.dragging = False
+        self.place(e.widget.winfo_toplevel())
+        self.save()
 
     def quit(self):
         self.save()
@@ -973,6 +1096,39 @@ class App:
         self.mod_result.grid(row=11, column=0, columnspan=2, sticky="w", pady=(6, 0))
         ttk.Checkbutton(d, text="Read new map advice aloud", variable=self.voice, command=self.save
                         ).grid(row=12, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        def slider(row, name, low, high, value, change):
+            """change() takes the value of the slider and returns the one in use."""
+            label = ttk.Label(d, text=f"{name}: {value}%")
+            label.grid(row=row, column=0, columnspan=2, sticky="w", pady=(8, 0))
+            scale = ttk.Scale(d, from_=low, to=high, value=value,
+                              command=lambda moved: label.configure(text=f"{name}: {change(moved)}%"))
+            for released in ("<ButtonRelease>", "<KeyRelease>"):
+                scale.bind(released, lambda e: self.save())
+            scale.grid(row=row + 1, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+            return scale
+
+        def opacity(value):
+            self.set_opacity(value)
+            return self.opacity
+
+        def size(value):
+            self.resize(value, self.width)
+            return self.size
+
+        def width(value):
+            self.resize(self.size, value)
+            return self.width
+
+        def reset():
+            for scale in scales:
+                scale.set(100)  # also calls its command
+            self.save()
+        # From 20%: an invisible overlay could not be found again.
+        slider(13, "Opacity of the overlay", 20, 100, self.opacity, opacity)
+        scales = (slider(15, "Size of the overlay", 70, 150, self.size, size),
+                  slider(17, "Width of the overlay", 80, 130, self.width, width))
+        ttk.Button(d, text="Default size and width", command=reset).grid(row=19, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
 
 def first_instance(name="DeadlockHelper"):

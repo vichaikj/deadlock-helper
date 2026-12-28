@@ -592,12 +592,31 @@ class ErrorTest(unittest.TestCase):
         self.app = a = h.App.__new__(h.App)  # no window
         a.root, a.move, a.tray, a.jobs = mock.Mock(), mock.Mock(), mock.Mock(), h.queue.Queue()
         a.builds, a.current, a.enemies, a.owned, a.clock, a.key, a.key_code = {}, None, [], set(), None, "F8", 0x77
-        a.voice = mock.Mock()
+        a.voice, a.opacity, a.at = mock.Mock(), 97, {a.root: (40, 160), a.move: (40, 50)}
+        a.size = a.width = 100
 
     def test_quits_even_if_settings_cannot_be_saved(self):
         with mock.patch.object(h, "write_json", side_effect=PermissionError):
             self.app.quit()
         self.app.root.destroy.assert_called_once_with()
+
+    def test_the_opacity_applies_to_both_windows_and_is_saved(self):
+        self.app.set_opacity("49.8")
+        for window in (self.app.root, self.app.move):
+            window.attributes.assert_called_once_with("-alpha", 0.5)
+        with mock.patch.object(h, "write_json") as write:
+            self.app.save()
+        self.assertEqual(write.call_args.args[1]["opacity"], 50)
+
+    def test_the_size_and_width_apply_to_the_advice_window_and_are_saved(self):
+        a = self.app
+        a.dpi, a.zoom, a.move_texts, a.move_line, a.place = 1, .5, [mock.Mock() for _ in range(3)], mock.Mock(), mock.Mock()
+        a.resize("148.9", "81")
+        a.move_line.configure.assert_called_once_with(width=360)  # not the zoom of the other window
+        a.move_texts[1].configure.assert_called_once_with(font=("Segoe UI", -26, "bold"), wraplength=360)
+        with mock.patch.object(h, "write_json") as write:
+            a.save()
+        self.assertEqual([write.call_args.args[1][name] for name in ("size", "width")], [150, 80])
 
     def test_an_error_does_not_stop_the_loop(self):
         self.app.jobs.put(mock.Mock(side_effect=RuntimeError))
@@ -775,6 +794,21 @@ class ClickThroughTest(unittest.TestCase):
                 windll.user32.GetWindowLongW.return_value = before
                 app.let_clicks_through(on)
                 self.assertEqual(windll.user32.SetWindowLongW.mock_calls, [mock.call(5, -20, after), mock.call(6, -20, after)])
+
+
+class ScreenTest(unittest.TestCase):
+    def test_a_window_stays_inside_its_screen(self):
+        area = -1920, 0, 0, 1040  # a second screen on the left
+        for wanted, size, found in (((-1800, 160), (340, 800), (-1800, 160)), ((-1800, 700), (340, 800), (-1800, 240)),
+                                    ((-100, -20), (340, 800), (-340, 0)), ((-1800, 160), (340, 1200), (-1800, 0))):
+            self.assertEqual(h.inside(*wanted, *size, area), found)
+
+    def test_a_window_moves_aside_only_if_it_covers_the_other(self):
+        area = 0, 0, 1366, 728
+        for spot, main, found in (((40, 50, 320, 80), (40, 160, 340, 500), (40, 50)), ((40, 50, 320, 80), (40, 20, 340, 700), (380, 50)),
+                                  ((1000, 50, 320, 80), (1000, 20, 340, 700), (680, 50)),
+                                  ((40, 50, 605, 113), (40, 20, 880, 700), (761, 50))):
+            self.assertEqual(h.aside(spot, main, area), found)
 
 
 class CursorTest(unittest.TestCase):
